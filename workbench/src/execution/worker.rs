@@ -120,7 +120,7 @@ fn main() {
         {
             _exit(125);
         }
-        let mut comment = [0u8; 64];
+        let mut comment = [0u8; 128]; // Up to two bounded comment lines.
         let replacement = match go {
             b'G' => SUFFIX,
             b'U' => profile::USAGE,

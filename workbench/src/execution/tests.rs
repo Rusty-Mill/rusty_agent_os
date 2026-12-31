@@ -62,7 +62,7 @@ fn edits_only_an_independent_copy() {
     );
     assert_eq!(
         result,
-        Outcome::Edited(b"original\nedited by Workbench\n".to_vec())
+        Outcome::Edited(vec![b"original\nedited by Workbench\n".to_vec()])
     );
     assert!(running);
     assert_eq!(original, b"original\n");
@@ -87,7 +87,7 @@ fn usage_worker_inserts_only_the_literal_escape_at_one_anchor() {
     let pad = " ".repeat(9000);
     assert_eq!(
         run(&format!("{pad}{anchor} or ...")),
-        Outcome::Edited(format!("{pad}{marker}{anchor} or ...").into_bytes())
+        Outcome::Edited(vec![format!("{pad}{marker}{anchor} or ...").into_bytes()])
     );
     for bad in [
         String::new(),
@@ -273,7 +273,7 @@ fn concurrent_admission_never_consumes_a_second_slot() {
 fn missing_capacity_refuses_before_bootstrap() {
     let _f = Fixture::new();
     let mut phases = vec![];
-    let result = execute(Edit::Note, "note", b"", Duration::from_secs(1), |phase| {
+    let result = execute(Edit::Note, &[vec![]], Duration::from_secs(1), |phase| {
         phases.push(phase);
         Some(Stop::ControlLost)
     });

@@ -73,13 +73,25 @@ impl Log {
     }
 }
 impl Journal {
-    pub(crate) fn rejected_output(&self, child: &str, revision: &str) -> io::Result<bool> {
+    pub(crate) fn blocks_promotion(
+        &self,
+        child: &str,
+        revision: &str,
+        review: Option<&str>,
+    ) -> io::Result<bool> {
         let log = self.0.lock().map_err(|_| corrupt())?;
-        Ok(log
-            .runs
-            .values()
-            .filter_map(|run| run.published.as_ref())
-            .any(|p| p.rejected && p.child == child && p.output == revision))
+        Ok(log.runs.iter().any(|(id, run)| {
+            let Some(p) = run.published.as_ref().filter(|p| p.child == child) else {
+                return false;
+            };
+            // A pair child cannot bypass checked acceptance via generic promote,
+            // including through a new checkpoint of just one of its edits.
+            if matches!(p.edit, crate::execution::Edit::Pair(_)) {
+                p.rejected || review != Some(id.as_str()) || p.output != revision
+            } else {
+                p.rejected && p.output == revision
+            }
+        }))
     }
 
     pub(crate) fn reject_result(&self, id: &str, target: &str) -> io::Result<Option<()>> {

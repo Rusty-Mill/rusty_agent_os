@@ -13,7 +13,7 @@ pub(crate) struct Start<'a> {
     pub run: &'a str,
     pub subject: &'a str,
     pub grant: &'a str,
-    pub comment: Option<crate::execution::Comment>,
+    pub comments: Vec<crate::execution::Comment>,
     pub tool: &'a str,
     pub revision: &'a str,
     pub wall_ms: u64,
@@ -171,7 +171,7 @@ impl Journal {
             subject,
             grant,
             tool,
-            comment,
+            comments,
             revision,
             wall_ms,
         } = start;
@@ -189,10 +189,16 @@ impl Journal {
         let mut binding = format!(
             "request_id={request} subject={subject} grant={grant} op=start target={workspace} run={run} tool={tool} revision={revision} wall_ms={wall_ms} issuer=service cancel_grant={cancel} until_ms={until_ms}"
         );
-        if let Some(comment) = comment {
-            // Preserve the exact approved sentence across replay. Underscore is not prose.
+        if !comments.is_empty() {
+            // Preserve request order and the existing single-sentence encoding.
             binding.push_str(" comment=");
-            binding.push_str(&comment.text().replace(' ', "_"));
+            binding.push_str(
+                &comments
+                    .iter()
+                    .map(|c| c.text().replace(' ', "_"))
+                    .collect::<Vec<_>>()
+                    .join("_"),
+            );
         }
         let row = log.job_row(workspace, &binding, "decision result=accepted")?;
         log.append(&row)?;

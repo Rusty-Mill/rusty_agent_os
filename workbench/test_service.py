@@ -147,6 +147,149 @@ class Service(unittest.TestCase):
         for op in [b"op=grant-comment ", b"op=start "]:
             self.assertEqual(sum(op in row and b"tool=edit-comment " in row for row in audit), len(cases))
 
+    def test_pair_requires_two_pinned_sources(self):
+        import shutil
+        self.install_worker()
+        source = self.sample()
+        fixtures = []
+        for path in ["src/main.rs", "src/config.rs"]:
+            (source / path).write_bytes((Path(__file__).parent / path).read_bytes())
+        for path in ["src/main.rs", "src/config.rs"]:
+            for missing in [True, False]:
+                fixture = shutil.copytree(source, source.parent / str(len(fixtures)))
+                fixtures.append(fixture.name)
+                if missing:
+                    (fixture / path).unlink()
+                else:
+                    (fixture / path).write_bytes((source / path).read_bytes() + b"\n")
+        self.start()
+        for name in fixtures:
+            _, wid, head, _ = self.ok("create", name).split()
+            key = self.ok("grant-pair", wid, "60").encode()
+            self.agent(key, "run", wid, head, "5000", "Main sentence.", "Config sentence.", denied=True)
+            self.assertEqual(self.ok("history", wid), "")
+            self.assertFalse(any("run" in row for row in self.events(wid)))
+        self.assertEqual(len(self.ok("list").splitlines()), len(fixtures))
+
+    def test_pair_scope_and_rejection(self):
+        self.install_worker()
+        source = self.sample()
+        paths = ["src/config.rs", "src/main.rs"]
+        for path in paths:
+            (source / path).write_bytes((Path(__file__).parent / path).read_bytes())
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        main, config = "A " + "a" * 45 + ".", "B " + "b" * 45 + "."
+        prefix = f"run {wid} {head} 5000 ".encode()
+        for grant in ["grant", "grant-usage", "grant-comment"]:
+            key = self.ok(grant, wid, "60").encode()
+            self.assertEqual(self.request(key + prefix + f"{main} {config}".encode()), b"forbidden\n")
+            self.ok("revoke", wid)
+        key = self.ok("grant-pair", wid, "60").encode()
+        self.agent(key, "grant-pair", wid, "60", denied=True)
+        for text in ["", "First sentence.", "First sentence. bad text.", "Bad. Good text.",
+                     "First sentence. Bad  text.", "First sentence. Bad\ntext.",
+                     "First sentence. A " + "x" * 46 + ".", "First sentence. Valid text. Extra sentence."]:
+            self.assertEqual(self.request(key + prefix + text.encode()), b"forbidden\n")
+        self.agent(key, "run", wid, head, "5000", main + " " + config, denied=True)
+        self.assertEqual(self.ok("history", wid), "")
+        run = self.agent(key, "run", wid, head, "5000", main, config).split()[1]
+        self.wait_run(run, "running")
+        self.agent(key, "cancel", run)
+        self.wait_run(run, "cancelled")
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        run = self.agent(key, "run", wid, head, "5000", main, config).split()[1]
+        self.wait_run(run, "completed")
+        self.assertEqual(len(self.ok("list").splitlines()), 2)
+        _, _, _, checkpoint, child, output = self.agent(key, "result", run).splitlines()[0].split()
+        self.agent(key, "accept", run, head, output, denied=True)
+        self.agent(key, "reject", run, head, output, denied=True)
+        self.ok("revoke", wid)
+        other = self.ok("grant-pair", wid, "60").encode()
+        self.agent(other, "result", run, denied=True)
+        self.agent(other, "accept", run, head, output, denied=True)
+        for op in ["accept", "reject"]:
+            for target, revision in [(checkpoint, output), (head, checkpoint)]:
+                self.assertIn(b"stale_revision", self.command(op, run, target, revision).stderr)
+        self.ok("reject", run, head, output)
+        self.ok("stop")
+        server.wait(timeout=5)
+        self.start()
+        self.assertEqual(self.ok("preview", run).splitlines()[1:], [
+            "M src/config.rs", "M src/main.rs", "+// Workbench: " + config,
+            "+// Workbench: " + main, "review rejected"])
+        self.assertNotEqual(self.command("accept", run, head, output).returncode, 0)
+        self.assertNotEqual(self.command("promote", wid, child, output).returncode, 0)
+        for path in paths:
+            self.assertEqual((self.root / "workspaces" / wid / "tree" / path).read_bytes(),
+                             (source / path).read_bytes())
+
+    def test_pair_review(self):
+        self.install_worker()
+        source = self.sample()
+        paths = ["src/config.rs", "src/main.rs"]
+        original = [(Path(__file__).parent / path).read_bytes() for path in paths]
+        for path, data in zip(paths, original):
+            (source / path).write_bytes(data)
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        key = self.ok("grant-pair", wid, "60").encode()
+        self.assertEqual(self.agent(key, "scope"), f"scope {wid} {head} edit-pair\n")
+        main, config = "Handles arguments.", "Checks root paths."
+        lines = ["// Workbench: " + text for text in (config, main)]
+        expected = [data.replace(anchor, line.encode() + b"\n" + anchor)
+                    for data, anchor, line in zip(original, [b"pub fn validate_root", b"fn main()"], lines)]
+        tree = self.root / "workspaces"
+
+        def files(workspace):
+            return [(tree / workspace / "tree" / path).read_bytes() for path in paths]
+
+        run = self.agent(key, "run", wid, head, "5000", main, config).split()[1]
+        self.wait_run(run, "completed")
+        result = self.agent(key, "result", run).splitlines()
+        _, _, _, _, child, output = result[0].split()
+        self.assertEqual(result[1:], ["M " + path for path in paths])
+        self.assertEqual(files(child), expected)
+        self.assertEqual(files(wid), original)
+        self.assertEqual(self.request(key + f"result {run}".encode()),
+                         ("\n".join(result) + "\nok\n").encode())
+        self.assertNotEqual(self.command("promote", wid, child, output).returncode, 0)
+        self.assertEqual([event["result"] for event in self.events(wid)
+                          if event.get("run") == run and event["result"] in ("accepted", "running", "succeeded")],
+                         ["accepted", "running", "succeeded"])
+        self.ok("stop")
+        server.wait(timeout=5)
+        self.start()
+        self.assertEqual(self.ok("preview", run).splitlines()[1:], result[1:] + ["+" + line for line in lines])
+        # Even if the child and its saved image agree, neither an altered
+        # second sentence nor a reversal matches the journaled proposal.
+        root = tree / child
+        image = root / "history" / output
+        targets = [image] + [root / "tree" / path for path in paths]
+        saved = [path.read_bytes() for path in targets]
+        for changes in [[(b"Checks", b"Denies")],
+                        [(config.encode(), b"X" * len(config)), (main.encode(), config.encode()),
+                         (b"X" * len(config), main.encode())]]:
+            image.chmod(0o600)
+            for path, data in zip(targets, saved):
+                for old, new in changes:
+                    data = data.replace(old, new)
+                path.write_bytes(data)
+            image.chmod(0o400)
+            for args in [("result", run), ("preview", run), ("accept", run, head, output),
+                         ("promote", wid, child, output)]:
+                self.assertNotEqual(self.command(*args).returncode, 0, args)
+            self.assertEqual(files(wid), original)
+        image.chmod(0o600)
+        for path, data in zip(targets, saved):
+            path.write_bytes(data)
+        image.chmod(0o400)
+        self.ok("accept", run, head, output)
+        self.assertEqual(files(wid), expected)
+        self.assertEqual([(source / path).read_bytes() for path in paths], original)
+        for op in ["accept", "reject"]:
+            self.assertIn(b"stale_revision", self.command(op, run, head, output).stderr)
+
     def test_comment_review(self):
         self.install_worker()
         source = self.sample() / "src/main.rs"

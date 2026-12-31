@@ -18,7 +18,11 @@ fn bounded(text: &str, max: u64) -> bool {
 }
 pub(super) fn valid(command: &str) -> bool {
     match command.splitn(5, ' ').collect::<Vec<_>>().as_slice() {
-        ["grant" | "grant-usage" | "grant-comment", id, ttl] => valid_id(id) && bounded(ttl, 3600),
+        [
+            "grant" | "grant-usage" | "grant-comment" | "grant-pair",
+            id,
+            ttl,
+        ] => valid_id(id) && bounded(ttl, 3600),
         [
             "revoke" | "status-run" | "result" | "preview" | "cancel",
             id,
@@ -27,9 +31,10 @@ pub(super) fn valid(command: &str) -> bool {
             valid_id(wid)
                 && valid_id(head)
                 && bounded(wall, 5000)
-                && rest
-                    .first()
-                    .is_none_or(|text| crate::execution::Comment::parse(text).is_some())
+                && rest.first().is_none_or(|text| {
+                    Edit::Comment(None).bind(Some(text)).is_some()
+                        || Edit::Pair(None).bind(Some(text)).is_some()
+                })
         }
         ["accept" | "reject", run, target, output] => {
             [run, target, output].into_iter().all(|id| valid_id(id))
@@ -108,7 +113,11 @@ impl Controller {
             [op @ ("status-run" | "result" | "preview" | "cancel"), id] => Ok(self
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
-            [op @ ("grant" | "grant-usage" | "grant-comment"), wid, ttl] => {
+            [
+                op @ ("grant" | "grant-usage" | "grant-comment" | "grant-pair"),
+                wid,
+                ttl,
+            ] => {
                 if store.state(wid).is_err() {
                     return Ok(store.denied(op, None, "forbidden"));
                 }
@@ -128,6 +137,7 @@ impl Controller {
                 let grant = Grant {
                     edit: match *op {
                         "grant-comment" => Edit::Comment(None),
+                        "grant-pair" => Edit::Pair(None),
                         "grant-usage" => Edit::Usage,
                         _ => Edit::Note,
                     },
@@ -356,14 +366,11 @@ impl Controller {
         );
         Ok(Some(if op == "preview" {
             let paths = diff.strip_suffix("ok\n").ok_or_else(corrupt)?;
-            let added = if p.edit.comment().is_some() {
-                format!(
-                    "+{}",
-                    String::from_utf8(p.edit.replacement()).map_err(|_| corrupt())?
-                )
-            } else {
-                String::new()
-            };
+            let mut added = String::new();
+            for comment in p.edit.comments().iter().rev() {
+                added.push('+');
+                added.push_str(&comment.line());
+            }
             let review = if p.rejected { "review rejected\n" } else { "" };
             format!(
                 "preview {binding} {target} {output_head} {} {}\n{paths}{added}{review}ok\n",

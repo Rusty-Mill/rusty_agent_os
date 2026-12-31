@@ -1,4 +1,4 @@
-import {applyPage, usageProof, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
+import {applyPage, pairReview, usageProof, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
 
 const $ = id => document.getElementById(id);
 const views = [...document.querySelectorAll('[data-view]')];
@@ -337,9 +337,10 @@ $('login').addEventListener('submit', event => {
 });
 $('lock').addEventListener('click', () => lock('Locked. Enter your browser code to reconnect.', true));
 
-function decisionButton(preview, decision) {
+function decisionButton(preview, decision, pair) {
   const accepting = decision === 'accept';
-  const button = el('button', accepting ? 'Accept and promote saved result' : 'Reject saved result');
+  const label = pair?.[decision] ?? (accepting ? 'Accept and promote saved result' : 'Reject saved result');
+  const button = el('button', label);
   button.type = 'button';
   button.id = `${decision}-run`;
   const {run, parent, target, output} = preview;
@@ -347,7 +348,9 @@ function decisionButton(preview, decision) {
     if (!session || $('console').hidden || button.disabled || !button.isConnected || selectedRun !== run ||
         data.workspace !== parent || decisionRequests.has(run)) return;
     const binding = `run ${run}, saved output ${output}\nWorkspace ${parent}, target revision ${target}.`;
-    if (!confirm(accepting ? `Accept and promote ${binding}` : `Reject ${binding}\nNo workspace will be changed.`)) return;
+    const prompt = pair ? `${label} (src/config.rs and src/main.rs)?\n${binding}`
+      : `${accepting ? 'Accept and promote' : 'Reject'} ${binding}`;
+    if (!confirm(accepting ? prompt : `${prompt}\nNo workspace will be changed.`)) return;
     const token = session;
     const controller = new AbortController();
     decisionRequests.set(run, controller);
@@ -425,7 +428,11 @@ $('preview-run').addEventListener('click', async () => {
       el('p', stale ? 'Stale: a workspace head differed when previewed.'
         : 'Workspace heads matched when previewed. This does not check live edits.'),
       el('h3', 'Changed paths'), changes);
-    if (result.added) {
+    const pair = pairReview(result);
+    if (pair) {
+      for (const [label, line] of pair.lines) panel.append(el('h3', label), el('pre', line));
+      panel.append(el('p', 'One decision covers both files. No build or test evidence for these comments.'));
+    } else if (result.added) {
       panel.append(el('h3', 'Added above fn main() · agent text'), el('pre', result.added),
         el('p', 'No build or test evidence for this comment.'));
     }
@@ -444,7 +451,7 @@ $('preview-run').addEventListener('click', async () => {
         panel.append(proof);
       }
       const actions = el('div');
-      actions.append(decisionButton(result, 'accept'), decisionButton(result, 'reject'));
+      actions.append(decisionButton(result, 'accept', pair), decisionButton(result, 'reject', pair));
       panel.append(actions);
       panel.querySelector('p').setAttribute('role', 'status');
       watchedHeads = new Map([[result.parent, result.target], [result.child, result.source_head]]);

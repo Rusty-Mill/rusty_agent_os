@@ -44,10 +44,12 @@ new owner key, stop and relaunch the console with that key.
   It compares the run's immutable input and output checkpoints and shows the
   recorded target parent revision, saved child head and both heads at the time
   of the request. Differences flag a stale head; matching IDs do not rule out
-  unsaved live changes. The only supported changes are `M note` (`edit-note`)
-  and `M src/main.rs` (`edit-usage` or `edit-comment`). No arbitrary file
-  contents are served. [Comment previews](../../docs/workbench/comment.md)
-  show the added line as untrusted text, without build or test evidence.
+  unsaved live changes. Single-file changes are `M note` (`edit-note`)
+  or `M src/main.rs` (`edit-usage` or `edit-comment`). `edit-pair` shows
+  both additions: above `pub fn validate_root` in `src/config.rs` and above
+  `fn main` in `src/main.rs`. Accept or reject **both files** in one decision.
+  No arbitrary file contents are served. [Comment previews](../../docs/workbench/comment.md)
+  show each added line as untrusted text, without build or test evidence.
   Daemon verification fields come only from events. For usage edits, opt into
   [independent owner verification](../../docs/workbench/verify.md#owner-preview)
   with `--receipts DIR` and reopen the preview after the offline check. The

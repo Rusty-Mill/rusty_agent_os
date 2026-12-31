@@ -10,10 +10,10 @@ pub(in crate::workspace) struct Candidate<'a> {
     plan: &'a Plan,
     pending: import::Pending<'a>,
     output: String,
-    bytes: &'a [u8],
+    bytes: &'a [Vec<u8>],
 }
 impl Plan {
-    pub(super) fn publish(&self, store: &Store, bytes: &[u8]) -> io::Result<Option<String>> {
+    pub(super) fn publish(&self, store: &Store, bytes: &[Vec<u8>]) -> io::Result<Option<String>> {
         let parent = store.state(&self.wid)?;
         if parent.head != self.head || self.cause().is_some() {
             return Err(corrupt());
@@ -61,12 +61,18 @@ impl Candidate<'_> {
     ) -> io::Result<()> {
         // Fresh inodes materialized by the bounded checkpoint decoder only.
         let state = State::read(stage.into(), id, head, name, &["branch", head])?;
-        let mut target = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(stage.join("tree").join(self.plan.edit.target()))?;
-        target.write_all(self.bytes)?;
-        target.sync_all()?;
+        let changes = self.plan.edit.changes();
+        if self.bytes.len() != changes.len() {
+            return Err(corrupt());
+        }
+        for (change, bytes) in changes.iter().zip(self.bytes) {
+            let mut target = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(stage.join("tree").join(change.target()))?;
+            target.write_all(bytes)?;
+            target.sync_all()?;
+        }
         let history = stage.join("history");
         import::private_dir(&history)?;
         let source = state.source()?;

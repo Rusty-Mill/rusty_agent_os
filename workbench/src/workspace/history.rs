@@ -116,12 +116,12 @@ pub(super) fn preflight(
         remaining: PATH_BUDGET,
     };
     let pending = source.walk(&mut encoder)?;
-    if encoder.out.len() > 1 << 20
-        || edit
-            .span(&diff::input(encoder.out.as_slice(), edit)?)
-            .is_none()
-    {
+    if encoder.out.len() > 1 << 20 {
         return Err(corrupt());
+    }
+    let inputs = diff::inputs(encoder.out.as_slice(), edit)?;
+    for (change, input) in edit.changes().iter().zip(inputs) {
+        change.span(&input).ok_or_else(corrupt)?;
     }
     pending.check()?;
     Ok(pending)

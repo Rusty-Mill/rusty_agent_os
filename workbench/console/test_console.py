@@ -12,6 +12,27 @@ import unittest
 
 
 class PreviewTest(unittest.TestCase):
+    def test_pair_requires_both_paths_and_both_sentences_in_wire_order(self):
+        import serve
+        run = 'a' * 32
+        header = f'preview {run}' + (' ' + 'b' * 32) * 8
+        paths = ['M src/config.rs', 'M src/main.rs']
+        lines = ['+// Workbench: Checks the root.', '+// Workbench: Handles requests.']
+        rows = [header, *paths, *lines]
+        preview = serve.run_preview(rows, run)
+        self.assertEqual(preview['changes'], paths)
+        self.assertEqual(preview['pair'], {'config': lines[0][1:], 'main': lines[1][1:]})
+        self.assertEqual(serve.run_preview(rows + ['review rejected'], run), dict(preview, rejected=True))
+        for tail in [paths, paths + lines[:1], paths[::-1] + lines, paths[:1] + lines,
+                     paths + lines * 2, paths + lines + ['review accepted']]:
+            with self.assertRaises(serve.Unavailable):
+                serve.run_preview([header, *tail], run)
+        for i in (3, 4):
+            for bad in ['Bad prefix.', '+// Workbench: One.', '+// Workbench: Bad  space.',
+                        '+// Workbench: A ' + 'x' * 46 + '.', '+// Workbench: Bad é.']:
+                with self.assertRaises(serve.Unavailable):
+                    serve.run_preview(rows[:i] + [bad] + rows[i+1:], run)
+
     def test_only_known_single_file_changes_with_optional_rejection(self):
         import serve
         run = 'a' * 32
