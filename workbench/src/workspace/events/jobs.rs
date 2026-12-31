@@ -158,7 +158,7 @@ impl Journal {
             Denial::Busy => "busy",
             Denial::EnforcementUnavailable => "enforcement_unavailable",
         };
-        self.audit_denial(Some(subject), op, target, grant, result)
+        self.audit_denial(Some(subject), op, target, grant, None, result)
     }
 
     pub(crate) fn accept(&self, start: Start<'_>) -> io::Result<String> {

@@ -38,11 +38,20 @@ hex digits. Responses are CLI text, not shell commands.
 
 | Tool | Arguments | Effect |
 | --- | --- | --- |
-| `scope` | `{}` | `scope WORKSPACE HEAD edit-note` |
-| `run` | `workspace`, `head`, integer `wall_ms` (1–5000) | Start only `edit-note`; returns `run RUNID` |
+| `scope` | `{}` | `scope WORKSPACE HEAD PROFILE` |
+| `run` | `workspace`, `head`, integer `wall_ms` (1–5000) | Start the granted profile; returns `run RUNID` |
 | `status-run` | `run_id` | Poll `status RUNID STATE ...` |
 | `cancel` | `run_id` | Request cancellation; poll status to confirm the outcome |
 | `result` | `run_id` | Bounded evidence, revision IDs and diff for that run |
+
+The owner chooses one profile per grant. `raosd grant PRIVATE_DIR ID TTL_SECONDS`
+still grants only `edit-note`. For a managed Workbench copy, the separate
+`raosd grant-usage PRIVATE_DIR ID TTL_SECONDS` grants only `edit-usage`: prefix
+the unique usage string in `src/main.rs` with `Rusty Agent OS Workbench\n`
+(literal backslash and n in Rust source). Both commands take the owner key on
+stdin and return a secret agent key; capture it privately, never in logs.
+The catalog names the granted profile. Neither the tree contents nor the agent
+select it. No tool, path, text, command or build arguments are accepted by `run`.
 
 Requests are serialized, not jobs. Use `cancel` explicitly; closing stdio or
 cancelling an MCP request is not job cancellation. The adapter checks live
@@ -76,11 +85,23 @@ python -B workbench/mcp/live.py
 
 `live.py` reuses `test_service.py` to install the real daemon offline in a
 temporary prefix, build the approved worker, start a private service, grant
-one fixture workspace and clean up. Only the fixture driver holds the owner
-key. The shared SDK exercise (`smoke.py`) completes an edit, cancels a running
+one workspace per test and clean up. Only the fixture driver holds the owner
+key. For `edit-note`, the shared SDK exercise (`smoke.py`) completes an edit, cancels a running
 edit, forces a 50 ms timeout, then loses access when the driver revokes the
 grant during another run. The test checks all four outcomes against CLI
 events, histories and the resulting files. A successful `result` contains
 `result RUNID PARENT INPUT_CHECKPOINT CHILD OUTPUT_CHECKPOINT` followed by
 `M note`. The admission head is linked by the snapshot event, not returned
 as the input checkpoint. Neither the parent nor the source is edited.
+
+Run `python -B workbench/mcp/live.py Live.test_usage` from a clean checkout
+for just the `edit-usage` case. It imports a disposable copy of `workbench/`
+(excluding `target` and `__pycache__`), obtains the separate grant and calls
+`await smoke.exercise(binary, root, key, profile='edit-usage')` with absolute
+`Path` objects. This SDK helper requires an already provisioned agent key file,
+checks denials for extra fields, wrong workspace and wrong head, then starts
+one run and compares the MCP result with the CLI, requiring `M src/main.rs`.
+It returns run, parent, input checkpoint, child and output checkpoint IDs.
+The driver checks source, parent and child bytes and reads actual events and
+preview through the console's Unix client. It does not build the child, attest
+to its correctness or promote it.

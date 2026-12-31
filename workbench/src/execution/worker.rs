@@ -1,4 +1,4 @@
-//! Trusted bootstrap + one closed edit operation. Build separately (see execution.md).
+//! Trusted bootstrap + closed edit operations. Build separately (see execution.md).
 //! No user-supplied code, paths, environment, arguments or tool selection.
 #[cfg(not(all(
     target_os = "linux",
@@ -117,10 +117,14 @@ fn main() {
         if !restrict()
             || syscall(1, 2, b"R".as_ptr(), 1usize) != 1
             || syscall(0, 0, &mut go as *mut u8, 1usize) != 1
-            || go != b'G'
         {
             _exit(125);
         }
+        let replacement = match go {
+            b'G' => SUFFIX,
+            b'U' => profile::USAGE,
+            _ => _exit(125),
+        };
         // Compile-time only harmless probes. Even if a syscall unexpectedly
         // returns, never perform an edit after a probe. clone3 has no valid
         // argument block; it cannot create a second process.
@@ -138,7 +142,7 @@ fn main() {
         // Deliberately paced fixture: give the supervisor a cancellation window.
         let delay = [0i64, 500_000_000];
         let ok = syscall(35, delay.as_ptr(), 0usize) == 0
-            && syscall(1, 1, SUFFIX.as_ptr(), SUFFIX.len()) == SUFFIX.len() as i64;
+            && syscall(1, 1, replacement.as_ptr(), replacement.len()) == replacement.len() as i64;
         _exit(if ok { 0 } else { 1 });
     }
 }

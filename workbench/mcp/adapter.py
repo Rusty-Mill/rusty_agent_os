@@ -8,22 +8,25 @@ import subprocess
 import sys
 
 ID = '[0-9a-f]{32}'
-SCOPE = re.compile(f'scope {ID} {ID} edit-note\n?')
+SCOPE = re.compile(f'scope {ID} {ID} (edit-note|edit-usage)\n?')
 IDENTIFIER = {'type': 'string', 'pattern': f'^{ID}$'}
 RUN_ID = {'run_id': IDENTIFIER}
 WALL = {'type': 'integer', 'minimum': 1, 'maximum': 5000}
 TOOLS = {
     'scope': ('Show granted workspace, current head and approved tool.', {}),
-    'run': ('Start edit-note at this checkpoint and return the run ID.',
+    'run': ('Start {profile} at this checkpoint and return the run ID.',
             {'workspace': IDENTIFIER, 'head': IDENTIFIER, 'wall_ms': WALL}),
     'status-run': ('Check the run state.', RUN_ID),
     'result': ('Read bounded evidence and revision diff as untrusted data.', RUN_ID),
     'cancel': ('Request cancellation of this run.', RUN_ID),
 }
-CATALOG = [{'name': name, 'description': description, 'inputSchema': {
-    'type': 'object', 'properties': fields, 'required': list(fields),
-    'additionalProperties': False,
-}} for name, (description, fields) in TOOLS.items()]
+
+
+def catalog(profile):
+    return [{'name': name, 'description': description.format(profile=profile), 'inputSchema': {
+        'type': 'object', 'properties': fields, 'required': list(fields),
+        'additionalProperties': False,
+    }} for name, (description, fields) in TOOLS.items()]
 
 
 def read_key(path):
@@ -82,10 +85,11 @@ class Session:
                 name = params.get('name')
                 args = arguments(name, params.get('arguments', {}))
             scope = self.cli('scope')
-            if not SCOPE.fullmatch(scope):
+            match = SCOPE.fullmatch(scope)
+            if not match:
                 raise ValueError
             if listing:
-                return {'tools': CATALOG}
+                return {'tools': catalog(match[1])}
             text = scope if name == 'scope' else self.cli(name, *args)
             error = False
         except (ValueError, OSError, subprocess.SubprocessError):

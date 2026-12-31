@@ -44,7 +44,10 @@ new owner key, stop and relaunch the console with that key.
   It compares the run's immutable input and output checkpoints and shows the
   recorded target parent revision, saved child head and both heads at the time
   of the request. Differences flag a stale head; matching IDs do not rule out
-  unsaved live changes. `M note` means the file changed; no content is served.
+  unsaved live changes. The only supported changes are `M note` (`edit-note`)
+  and `M src/main.rs` (`edit-usage`). Neither serves file contents. A successful
+  run and its preview do not imply verification: only a recorded verification
+  event supplies that result. The console cannot issue grants or choose a tool.
   Preview never publishes a change. If polling observes a different parent or
   child head, both decision controls stay disabled until a fresh preview.
 - **Accept or reject (#2052):** confirm the run ID, target workspace and

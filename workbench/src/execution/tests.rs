@@ -69,6 +69,38 @@ fn edits_only_an_independent_copy() {
 }
 
 #[test]
+fn usage_worker_inserts_only_the_literal_escape_at_one_anchor() {
+    let f = Fixture::new();
+    f.build("normal");
+    let anchor = "usage: raosd serve|status|stop|list PRIVATE_DIR";
+    let marker = r"Rusty Agent OS Workbench\n";
+    let run = |input: &str| {
+        execute_in(
+            &f.0,
+            "edit-usage",
+            "src/main.rs",
+            input.as_bytes(),
+            Duration::from_secs(3),
+            |_| None,
+        )
+    };
+    let pad = " ".repeat(9000);
+    assert_eq!(
+        run(&format!("{pad}{anchor} or ...")),
+        Outcome::Edited(format!("{pad}{marker}{anchor} or ...").into_bytes())
+    );
+    for bad in [
+        String::new(),
+        format!("{anchor}{anchor}"),
+        format!("{marker}{anchor}"),
+        format!("{anchor} ... Rusty Agent OS Workbench"),
+        format!("{anchor}{}", " ".repeat(1 << 20)),
+    ] {
+        assert_eq!(run(&bad), Outcome::Denied);
+    }
+}
+
+#[test]
 fn denies_other_tools_paths_and_excessive_budgets_before_setup() {
     let f = Fixture::new();
     let too_long = [0u8; MAX_BYTES - SUFFIX.len() + 1];
@@ -192,7 +224,7 @@ fn kernel_denies_outside_open_and_process_and_network_apis() {
         "inspect_parent",
     ] {
         f.build(probe);
-        let (mut copy, output) = copy(b"unchanged").unwrap();
+        let (mut copy, output) = copy(b"unchanged", SUFFIX.len()).unwrap();
         let mut worker = spawn(&f.0, output).unwrap();
         wait_ready(&mut worker);
         worker.0.stdin.take().unwrap().write_all(b"G").unwrap();
@@ -254,7 +286,7 @@ fn loss_of_launching_thread_kills_blocked_worker() {
     use std::os::unix::process::ExitStatusExt;
     let f = Fixture::new();
     f.build("normal");
-    let (_copy, output) = copy(b"note").unwrap();
+    let (_copy, output) = copy(b"note", SUFFIX.len()).unwrap();
     let install = f.0.clone();
     // Keep dispatch pipe open in this thread: only the kernel parent-death
     // signal, not EOF or the ordinary stop path, should end the helper.
@@ -299,7 +331,7 @@ fn wait_exit(worker: &mut Worker) -> std::process::ExitStatus {
 #[test]
 fn private_copy_is_write_only_and_cannot_grow_or_shrink() {
     let input = vec![b'x'; MAX_BYTES - SUFFIX.len()];
-    let (file, mut edit) = copy(&input).unwrap();
+    let (file, mut edit) = copy(&input, SUFFIX.len()).unwrap();
     assert_eq!(file.metadata().unwrap().len(), MAX_BYTES as u64);
     assert!(edit.read_exact(&mut [0]).is_err());
     assert!(edit.set_len(1).is_err());

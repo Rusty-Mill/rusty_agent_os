@@ -2,6 +2,7 @@
 use super::{Store, corrupt, fresh_id, valid_id};
 use super::{history, valid_command};
 use crate::OwnerKey;
+use crate::execution::Edit;
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant, SystemTime};
@@ -17,7 +18,7 @@ fn bounded(text: &str, max: u64) -> bool {
 }
 pub(super) fn valid(command: &str) -> bool {
     match command.split(' ').collect::<Vec<_>>().as_slice() {
-        ["grant", id, ttl] => valid_id(id) && bounded(ttl, 3600),
+        ["grant" | "grant-usage", id, ttl] => valid_id(id) && bounded(ttl, 3600),
         [
             "revoke" | "status-run" | "result" | "preview" | "cancel",
             id,
@@ -32,6 +33,7 @@ pub(super) fn valid(command: &str) -> bool {
 }
 
 struct Grant {
+    edit: Edit,
     remaining: std::cell::Cell<u8>,
     subject: String,
     id: String,
@@ -49,7 +51,9 @@ impl Grant {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_millis();
-        store.events.policy(op, wid, &self.subject, &self.id, until)
+        store
+            .events
+            .policy(op, wid, &self.subject, &self.id, until, self.edit.tool())
     }
 }
 
@@ -91,12 +95,12 @@ impl Controller {
             [op @ ("status-run" | "result" | "preview" | "cancel"), id] => Ok(self
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
-            ["grant", wid, ttl] => {
+            [op @ ("grant" | "grant-usage"), wid, ttl] => {
                 if store.state(wid).is_err() {
-                    return Ok(store.denied("grant", None, "forbidden"));
+                    return Ok(store.denied(op, None, "forbidden"));
                 }
                 if self.grants.get(*wid).is_some_and(Grant::live) {
-                    return Ok(store.denied("grant", Some(wid), "busy"));
+                    return Ok(store.denied(op, Some(wid), "busy"));
                 }
                 let key = format!("{}{}\n", fresh_id()?, fresh_id()?);
                 if owner.authenticate(key.as_bytes()).is_some()
@@ -109,6 +113,11 @@ impl Controller {
                 }
                 let ttl = Duration::from_secs(ttl.parse().map_err(|_| corrupt())?);
                 let grant = Grant {
+                    edit: if *op == "grant-usage" {
+                        Edit::Usage
+                    } else {
+                        Edit::Note
+                    },
                     remaining: std::cell::Cell::new(8),
                     subject: fresh_id()?,
                     id: fresh_id()?,
@@ -116,7 +125,7 @@ impl Controller {
                     expires: Instant::now() + ttl,
                     until: SystemTime::now() + ttl,
                 };
-                grant.audit(store, "grant", wid)?;
+                grant.audit(store, op, wid)?;
                 self.grants.insert((*wid).into(), grant);
                 Ok(key + "ok\n")
             }
@@ -148,9 +157,14 @@ impl Controller {
         };
         let cmd = std::str::from_utf8(data).unwrap_or_default();
         let deny = |op: &str, reason: &str| -> io::Result<String> {
-            store
-                .events
-                .audit_denial(Some(&g.subject), op, Some(wid), Some(&g.id), reason)?;
+            store.events.audit_denial(
+                Some(&g.subject),
+                op,
+                Some(wid),
+                Some(&g.id),
+                Some(g.edit),
+                reason,
+            )?;
             Ok(format!("{reason}\n"))
         };
         if g.live() && valid(cmd) {
@@ -158,7 +172,11 @@ impl Controller {
                 ["scope"] => {
                     let state = store.state(wid)?;
                     if g.live() {
-                        return Ok(format!("scope {wid} {} edit-note\nok\n", state.head));
+                        return Ok(format!(
+                            "scope {wid} {} {}\nok\n",
+                            state.head,
+                            g.edit.tool()
+                        ));
                     }
                 }
                 [op @ ("status-run" | "result" | "cancel"), id] => {
@@ -226,6 +244,10 @@ impl Controller {
             return deny("stale_revision");
         }
         let parent = store.state(&p.parent)?;
+        let child = store.state(&p.child)?;
+        let (before, _) = history::image(&parent, &p.checkpoint)?.ok_or_else(corrupt)?;
+        let (after, _) = history::image(&child, &p.output)?.ok_or_else(corrupt)?;
+        history::diff::checked_edit(before, after, p.edit)?;
         let response = store.promote(
             &parent,
             &p.child,
@@ -311,10 +333,7 @@ impl Controller {
         let child = store.state(&p.child)?;
         let (before, target) = history::image(&parent, &p.checkpoint)?.ok_or_else(corrupt)?;
         let (after, output_head) = history::image(&child, &p.output)?.ok_or_else(corrupt)?;
-        let diff = history::diff::compare(before, after)?;
-        if diff != "M note\nok\n" {
-            return Err(corrupt());
-        }
+        let diff = history::diff::checked_edit(before, after, p.edit)?;
         let binding = format!(
             "{id} {} {} {} {}",
             p.parent, p.checkpoint, p.child, p.output
