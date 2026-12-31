@@ -92,7 +92,8 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
         }
         let result;
         let reply: &[u8] = match owner.authenticate(&request) {
-            None => b"unauthenticated\n",
+            None => store.unauthenticated(),
+            Some(b"status") if store.events.ready().is_err() => b"enforcement_unavailable\n",
             Some(b"status") => b"running\n",
             Some(b"stop") => {
                 let current = fs::symlink_metadata(path)?;
@@ -125,7 +126,7 @@ fn run() -> io::Result<()> {
         io::Error::other(
             "usage: raosd serve|status|stop|list PRIVATE_DIR or \
              raosd create|inspect|history|evidence PRIVATE_DIR ID or raosd branch PRIVATE_DIR ID REV or \
-             raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
+             raosd events PRIVATE_DIR ID AFTER or raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
              raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV",
         )
     };
@@ -138,7 +139,7 @@ fn run() -> io::Result<()> {
         Some("serve") if args.next().is_none() => serve(root, timeout(root)?, OwnerKey::read()?),
         Some(
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
-            | "diff" | "branch" | "evidence" | "restore" | "promote"),
+            | "diff" | "branch" | "evidence" | "restore" | "promote" | "events"),
         ) => {
             let mut command = cmd.to_owned();
             for arg in args {
@@ -171,12 +172,13 @@ fn run() -> io::Result<()> {
             match (cmd, reply) {
                 (
                     "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
-                    | "evidence" | "restore" | "promote",
+                    | "evidence" | "restore" | "promote" | "events",
                     response,
                 ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);
                     Ok(())
                 }
+                (_, "invalid_request\n") => Err(io::Error::other("invalid_request")),
                 (_, "forbidden\n") => Err(io::Error::other("forbidden")),
                 (_, "stale_revision\n") => Err(io::Error::other("stale_revision")),
                 (_, "enforcement_unavailable\n") => {

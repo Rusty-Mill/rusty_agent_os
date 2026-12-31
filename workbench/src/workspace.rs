@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod events;
 mod history;
 mod revision;
 
@@ -38,6 +39,12 @@ fn fresh_id() -> io::Result<String> {
 pub fn valid_command(command: &str) -> bool {
     match command.split_once(' ') {
         Some(("create", name)) => valid_source(name),
+        Some(("events", args)) => args.split_once(' ').is_some_and(|(id, after)| {
+            valid_id(id)
+                && after.len() <= 20
+                && after.bytes().all(|b| b.is_ascii_digit())
+                && after.parse::<u64>().is_ok()
+        }),
         Some(("inspect" | "history" | "evidence", id)) => valid_id(id),
         Some(("diff" | "restore" | "promote", args)) => {
             let mut ids = args.split(' ');
@@ -54,6 +61,7 @@ pub fn valid_command(command: &str) -> bool {
 pub struct Store {
     approved: HashMap<String, import::Source>,
     workspaces: PathBuf,
+    pub(crate) events: events::Journal,
 }
 
 fn corrupt() -> io::Error {
@@ -96,10 +104,12 @@ impl Store {
         let store = Self {
             approved,
             workspaces,
+            events: events::Journal::open(root)?,
         };
         for id in store.ids()? {
             history::recover(&store.workspaces.join(id))?;
         }
+        store.events.reconcile(&store)?;
         Ok(store)
     }
 
@@ -154,6 +164,7 @@ impl Store {
     fn create<'a>(
         &self,
         name: &str,
+        origin: Option<(&str, &str)>,
         prepare: impl FnOnce(&Path, &str, &str) -> io::Result<Option<import::Pending<'a>>>,
     ) -> io::Result<String> {
         let ids = self.ids()?;
@@ -176,19 +187,25 @@ impl Store {
             }
             file.sync_all()?;
             File::open(&stage)?.sync_all()?;
-            if let Some(pending) = pending {
-                pending.check()?;
-            }
-            fs::rename(&stage, self.workspaces.join(id))
+            let (op, details) = match origin {
+                Some((parent, rev)) => ("branch", format!(" parent={parent} checkpoint={rev}")),
+                None => ("create", format!(" source={name}")),
+            };
+            self.events
+                .publication(op, &id, &head, &details, &parent, || {
+                    if let Some(pending) = pending {
+                        pending.check()?;
+                    }
+                    fs::rename(&stage, self.workspaces.join(&id))
+                })
         };
-        if let Err(error) = publish() {
-            revision::discard(&stage)?;
-            return Err(error);
-        }
-        // Rename already committed the whole workspace. A failed durability
-        // barrier must not be reported as a rejection or retried blindly.
-        if parent.sync_all().is_err() {
-            return Ok("commit_unknown\n".into());
+        match publish() {
+            Ok(Some(())) => (),
+            Ok(None) => return Ok("commit_unknown\n".into()),
+            Err(error) => {
+                revision::discard(&stage)?;
+                return Err(error);
+            }
         }
         Ok(format!("{row}ok\n"))
     }
@@ -200,7 +217,7 @@ impl Store {
                 let Some(source) = self.approved.get(name).filter(|s| s.check().is_ok()) else {
                     return Ok("forbidden\n".into());
                 };
-                self.create(name, |stage, _, _| {
+                self.create(name, None, |stage, _, _| {
                     source.copy(&stage.join("tree")).map(Some)
                 })
             }
@@ -212,7 +229,7 @@ impl Store {
             }
             Some((
                 op @ ("history" | "snapshot" | "diff" | "branch" | "evidence" | "restore"
-                | "promote"),
+                | "promote" | "events"),
                 args,
             )) => {
                 let (id, rest) = args.split_once(' ').unwrap_or((args, ""));
@@ -222,11 +239,12 @@ impl Store {
                 }
                 let state = self.state(id)?;
                 match op {
+                    "events" => self.events.page(id, rest.parse().map_err(|_| corrupt())?),
                     "branch" => self.branch(&state, rest),
                     "evidence" => Ok(state.evidence + "ok\n"),
                     "restore" => self.restore(&state, rest),
                     "promote" => self.promote(&state, rest),
-                    _ => history::request(&state, op, rest),
+                    _ => history::request(&state, op, rest, &self.events),
                 }
             }
             None if command == "list" => {
@@ -241,12 +259,43 @@ impl Store {
         }
     }
 
+    pub fn unauthenticated(&self) -> &'static [u8] {
+        if self.events.deny("unknown", None, "unauthenticated").is_ok() {
+            b"unauthenticated\n"
+        } else {
+            b"enforcement_unavailable\n"
+        }
+    }
+
+    fn denied(&self, op: &str, target: Option<&str>, result: &str) -> String {
+        if self.events.deny(op, target, result).is_ok() {
+            format!("{result}\n")
+        } else {
+            "enforcement_unavailable\n".into()
+        }
+    }
+
     pub fn request(&self, data: &[u8]) -> String {
+        if self.events.ready().is_err() {
+            return "enforcement_unavailable\n".into();
+        }
         match std::str::from_utf8(data) {
-            Ok(command) if valid_command(command) => self
-                .perform(command)
-                .unwrap_or_else(|_| "enforcement_unavailable\n".into()),
-            _ => "invalid_request\n".into(),
+            Ok(command) if valid_command(command) => {
+                let reply = self
+                    .perform(command)
+                    .unwrap_or_else(|_| "enforcement_unavailable\n".into());
+                let op = command.split(' ').next().unwrap();
+                match reply.as_str() {
+                    "stale_revision\n" => {
+                        self.denied(op, command.split(' ').nth(1), "stale_revision")
+                    }
+                    "forbidden\n" | "invalid_request\n" | "enforcement_unavailable\n" => {
+                        self.denied(op, None, reply.trim_end())
+                    }
+                    _ => reply,
+                }
+            }
+            _ => self.denied("unknown", None, "invalid_request"),
         }
     }
 }

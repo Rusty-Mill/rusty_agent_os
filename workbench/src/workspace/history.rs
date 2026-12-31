@@ -104,7 +104,7 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn save(state: &State, seq: usize) -> io::Result<String> {
+fn save(state: &State, seq: usize, events: &super::events::Journal) -> io::Result<String> {
     let dir = &state.dir;
     let source = state.source()?;
     let history = dir.join("history");
@@ -115,10 +115,17 @@ fn save(state: &State, seq: usize) -> io::Result<String> {
     File::open(dir)?.sync_all()?;
     let parent = File::open(&history)?;
     let rev = fresh_id()?;
-    let (row, _) = capture(&source, state, &history, &rev, seq)?;
-    if parent.sync_all().is_err() {
+    let Some((row, _)) = events.publication(
+        "snapshot",
+        &state.id,
+        &rev,
+        &format!(" input={}", state.head),
+        &parent,
+        || capture(&source, state, &history, &rev, seq),
+    )?
+    else {
         return Ok("commit_unknown\n".into());
-    }
+    };
     Ok(format!("{row}ok\n"))
 }
 
@@ -267,12 +274,17 @@ pub(super) fn materialize(input: impl Read, dest: &Path) -> io::Result<()> {
     diff::materialize(input, dest)
 }
 
-pub(super) fn request(state: &State, op: &str, args: &str) -> io::Result<String> {
+pub(super) fn request(
+    state: &State,
+    op: &str,
+    args: &str,
+    events: &super::events::Journal,
+) -> io::Result<String> {
     let rows = catalog(state)?;
     let dir = &state.dir;
     match op {
         "history" => Ok(rows.into_values().collect::<String>() + "ok\n"),
-        "snapshot" if args == state.head => save(state, rows.len() + 1),
+        "snapshot" if args == state.head => save(state, rows.len() + 1, events),
         "snapshot" if state.known_head(args) => Ok("stale_revision\n".into()),
         "diff" => {
             let (from, to) = args.split_once(' ').ok_or_else(corrupt)?;
