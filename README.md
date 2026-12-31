@@ -6,7 +6,20 @@ The kernel protects resources. Userspace understands agents.
 **Planning stage.** The first product is **Rusty Agent OS Workbench**, a
 headless Rust service for Linux with a CLI, MCP and a browser console.
 The native kernel is a parallel track, not a prerequisite for Workbench.
-No runnable release or build command exists yet.
+The platform contracts and host harness are testable; neither is a runnable OS release.
+
+## Foundation checks
+
+From the repository root on Linux with Python 3.11+:
+
+```sh
+python3 -B -m unittest discover -s fixtures/workbench -v
+python3 -B -m unittest discover -s tests -v
+```
+
+See the [Workbench admission contract](docs/workbench/contracts.md) and
+[K0 boot contract and harness instructions](docs/k0.md). Fixture results do not
+prove live Linux enforcement or a guest boot.
 
 | Start here | Question |
 | --- | --- |
