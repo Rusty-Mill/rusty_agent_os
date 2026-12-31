@@ -3,7 +3,11 @@ use std::{fs, process::Command};
 
 // The production adapter intentionally refuses concurrent jobs.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-struct Fixture(std::path::PathBuf, std::sync::MutexGuard<'static, ()>);
+struct Fixture(
+    std::path::PathBuf,
+    #[expect(dead_code, reason = "serializes worker fixtures until drop")]
+    std::sync::MutexGuard<'static, ()>,
+);
 
 impl Fixture {
     fn new() -> Self {

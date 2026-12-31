@@ -230,12 +230,21 @@ struct Promotion<'a> {
 
 impl Store {
     pub(super) fn branch(&self, state: &State, rev: &str) -> io::Result<String> {
+        self.branch_with(state, rev, None)
+    }
+    pub(super) fn branch_with(
+        &self,
+        state: &State,
+        rev: &str,
+        edit: Option<&super::runs::Candidate<'_>>,
+    ) -> io::Result<String> {
         let Some((input, base)) = history::image(state, rev)? else {
             return Ok("forbidden\n".into());
         };
         self.create(
             &state.name,
             Some((&state.id, rev)),
+            edit,
             |stage, child, first| {
                 history::materialize(input, &stage.join("tree"))?;
                 record(

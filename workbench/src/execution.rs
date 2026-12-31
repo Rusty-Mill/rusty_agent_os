@@ -1,5 +1,4 @@
-//! Internal only; no client dispatch until authorization and events are integrated.
-#![allow(dead_code)]
+//! Internal fixed operation, called only by the authorized run controller.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -36,6 +35,10 @@ pub(crate) enum Outcome {
 
 mod profile;
 use profile::{MAX_BYTES, SUFFIX};
+
+pub(crate) fn fits(input: &[u8]) -> bool {
+    input.len() <= MAX_BYTES - SUFFIX.len()
+}
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -179,7 +182,7 @@ fn execute_in(
 ) -> Outcome {
     if tool != "edit-note"
         || target != "note"
-        || input.len() > MAX_BYTES - SUFFIX.len()
+        || !fits(input)
         || !(Duration::from_millis(1)..=Duration::from_secs(5)).contains(&wall)
     {
         return Outcome::Denied;

@@ -104,7 +104,30 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn save(state: &State, seq: usize, events: &super::events::Journal) -> io::Result<String> {
+// Reserve only small, eligible images for automated edits. Retain the
+// original pins until the checkpoint rename so the budget cannot drift.
+pub(super) fn preflight(source: &import::Source) -> io::Result<import::Pending<'_>> {
+    let mut encoder = Encoder {
+        out: Vec::new(),
+        lengths: Vec::new(),
+        remaining: PATH_BUDGET,
+    };
+    let pending = source.walk(&mut encoder)?;
+    if encoder.out.len() > 1 << 20 || !crate::execution::fits(&diff::note(encoder.out.as_slice())?)
+    {
+        return Err(corrupt());
+    }
+    pending.check()?;
+    Ok(pending)
+}
+
+pub(super) fn save(
+    state: &State,
+    seq: usize,
+    events: &super::events::Journal,
+    job: Option<&str>,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<String> {
     let dir = &state.dir;
     let source = state.source()?;
     let history = dir.join("history");
@@ -119,9 +142,13 @@ fn save(state: &State, seq: usize, events: &super::events::Journal) -> io::Resul
         "snapshot",
         &state.id,
         &rev,
-        &format!(" input={}", state.head),
+        &format!(
+            " input={}{}",
+            state.head,
+            job.map_or(String::new(), |id| format!(" job_id={id}"))
+        ),
         &parent,
-        || capture(&source, state, &history, &rev, seq),
+        || capture_checked(&source, state, &history, &rev, seq, check),
     )?
     else {
         return Ok("commit_unknown\n".into());
@@ -135,6 +162,17 @@ pub(super) fn capture<'a>(
     history: &Path,
     rev: &str,
     seq: usize,
+) -> io::Result<(String, import::Pending<'a>)> {
+    capture_checked(source, state, history, rev, seq, || Ok(()))
+}
+
+fn capture_checked<'a>(
+    source: &'a import::Source,
+    state: &State,
+    history: &Path,
+    rev: &str,
+    seq: usize,
+    check: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<(String, import::Pending<'a>)> {
     let id = &state.id;
     let head = &state.head;
@@ -166,6 +204,7 @@ pub(super) fn capture<'a>(
         file.set_permissions(Permissions::from_mode(0o400))?;
         file.sync_all()?;
         pending.check()?;
+        check()?;
         fs::rename(&stage, target)?;
         Ok((row, pending))
     };
@@ -284,7 +323,7 @@ pub(super) fn request(
     let dir = &state.dir;
     match op {
         "history" => Ok(rows.into_values().collect::<String>() + "ok\n"),
-        "snapshot" if args == state.head => save(state, rows.len() + 1, events),
+        "snapshot" if args == state.head => save(state, rows.len() + 1, events, None, || Ok(())),
         "snapshot" if state.known_head(args) => Ok("stale_revision\n".into()),
         "diff" => {
             let (from, to) = args.split_once(' ').ok_or_else(corrupt)?;

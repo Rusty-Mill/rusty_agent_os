@@ -126,6 +126,7 @@ impl Log {
             .and_then(|s| s.strip_prefix("workspace="))
             .filter(|id| valid_id(id))
             .ok_or_else(corrupt)?;
+        self.index_publication(row)?;
         let rows = self.rows.entry(wid.into()).or_default();
         if fields.next() != Some(format!("seq={}", rows.len() + 1).as_str()) {
             return Err(corrupt());
@@ -261,7 +262,13 @@ impl Journal {
         if log.len + (2 * MAX_ROW) as u64 > MAX_LOG {
             return Err(corrupt());
         }
-        log.append(&format!("private result=prepared time_ms={} subject=owner grant=owner request_id={} op={op} target={wid} kind=publication revision={revision}{details}\n", now()?, fresh_id()?))?;
+        let (subject, grant) = log.publication_actor(details)?;
+        let prepare = format!(
+            "private result=prepared time_ms={} subject={subject} grant={grant} request_id={} op={op} target={wid} kind=publication revision={revision}{details}\n",
+            now()?,
+            fresh_id()?
+        );
+        log.append(&prepare)?;
         let outcome = publish();
         if outcome.is_ok() && parent.sync_all().is_err() || log.complete(outcome.is_ok()).is_err() {
             log.failed = true;
@@ -300,7 +307,23 @@ impl Journal {
         self.audit_denial(owner, op, target, owner, result)
     }
 
-    fn audit_denial(
+    pub(super) fn policy(
+        &self,
+        op: &str,
+        wid: &str,
+        subject: &str,
+        grant: &str,
+        until: u128,
+    ) -> io::Result<()> {
+        let row = format!(
+            "private request_id={} time_ms={} subject=owner op={op} target={wid} recipient={subject} grant={grant} until_ms={until} kind=decision result=allowed\n",
+            fresh_id()?,
+            now()?
+        );
+        self.0.lock().map_err(|_| corrupt())?.append(&row)
+    }
+
+    pub(super) fn audit_denial(
         &self,
         subject: Option<&str>,
         op: &str,
@@ -322,7 +345,9 @@ impl Journal {
     pub(crate) fn ready(&self) -> io::Result<()> {
         let log = self.0.lock().map_err(|_| corrupt())?;
         log.check()?;
-        if log.len + (2 * MAX_ROW) as u64 > MAX_LOG {
+        // Leave room for acceptance, checkpoint, dispatch, exit, the
+        // two branch records and terminal resolution before new requests.
+        if log.len + (10 * MAX_ROW) as u64 > MAX_LOG {
             return Err(corrupt());
         }
         Ok(())

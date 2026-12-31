@@ -1,4 +1,4 @@
-//! Trusted owner management only. No payload or agent access to this store.
+//! Service-private store. Limited agent requests go through runs::Controller.
 use crate::{config::validate_root, import};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod events;
 mod history;
 mod revision;
+pub(crate) mod runs;
 
 const LIMIT: usize = 512;
 const STAGE: &str = ".import";
@@ -37,6 +38,9 @@ fn fresh_id() -> io::Result<String> {
 }
 
 pub fn valid_command(command: &str) -> bool {
+    if runs::valid(command) {
+        return true;
+    }
     match command.split_once(' ') {
         Some(("create", name)) => valid_source(name),
         Some(("events", args)) => args.split_once(' ').is_some_and(|(id, after)| {
@@ -61,7 +65,7 @@ pub fn valid_command(command: &str) -> bool {
 pub struct Store {
     approved: HashMap<String, import::Source>,
     workspaces: PathBuf,
-    pub(crate) events: events::Journal,
+    pub(crate) events: std::sync::Arc<events::Journal>,
 }
 
 fn corrupt() -> io::Error {
@@ -104,7 +108,7 @@ impl Store {
         let store = Self {
             approved,
             workspaces,
-            events: events::Journal::open(root)?,
+            events: std::sync::Arc::new(events::Journal::open(root)?),
         };
         for id in store.ids()? {
             history::recover(&store.workspaces.join(id))?;
@@ -165,6 +169,7 @@ impl Store {
         &self,
         name: &str,
         origin: Option<(&str, &str)>,
+        edit: Option<&runs::Candidate<'_>>,
         prepare: impl FnOnce(&Path, &str, &str) -> io::Result<Option<import::Pending<'a>>>,
     ) -> io::Result<String> {
         let ids = self.ids()?;
@@ -186,15 +191,24 @@ impl Store {
                 file.write_all(row.as_bytes())?;
             }
             file.sync_all()?;
+            if let Some(edit) = edit {
+                edit.capture(&stage, &id, &head, name)?;
+            }
             File::open(&stage)?.sync_all()?;
-            let (op, details) = match origin {
+            let (op, mut details) = match origin {
                 Some((parent, rev)) => ("branch", format!(" parent={parent} checkpoint={rev}")),
                 None => ("create", format!(" source={name}")),
             };
+            if let Some(edit) = edit {
+                details.push_str(&edit.details());
+            }
             self.events
                 .publication(op, &id, &head, &details, &parent, || {
                     if let Some(pending) = pending {
                         pending.check()?;
+                    }
+                    if let Some(edit) = edit {
+                        edit.check()?;
                     }
                     fs::rename(&stage, self.workspaces.join(&id))
                 })
@@ -217,7 +231,7 @@ impl Store {
                 let Some(source) = self.approved.get(name).filter(|s| s.check().is_ok()) else {
                     return Ok("forbidden\n".into());
                 };
-                self.create(name, None, |stage, _, _| {
+                self.create(name, None, None, |stage, _, _| {
                     source.copy(&stage.join("tree")).map(Some)
                 })
             }

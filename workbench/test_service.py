@@ -7,6 +7,7 @@ import selectors
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -89,6 +90,269 @@ class Service(unittest.TestCase):
         rows = [dict(item.split("=", 1) for item in row.split()) for row in lines[:-1]]
         self.assertEqual(lines[-1], f"next {after + len(rows)}")
         return rows
+
+    def agent(self, key, *args, denied=False):
+        result = subprocess.run([self.binary, args[0], self.root, *args[1:]], input=key,
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode != 0, denied, (args, result.stderr))
+        return result.stdout.decode()
+
+    def test_run_grant_is_private_scoped_ephemeral_and_revocable(self):
+        self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        other = self.ok("create", "sample").split()[1]
+        for ttl in ["0", "3601", "-1", "+1"]:
+            self.assertNotEqual(self.command("grant", wid, ttl).returncode, 0)
+        key = self.ok("grant", wid, "60").encode()
+        self.assertRegex(key, rb"^[0-9a-f]{64}\n$")
+        self.assertNotEqual(key, self.key)
+        self.assertNotEqual(self.command("grant", wid, "60").returncode, 0)
+        self.assertEqual(self.agent(key, "scope"), f"scope {wid} {head} edit-note\n")
+        for cmd in ["list", "stop", "status", f"grant {other} 10", f"revoke {wid}",
+                    f"inspect {other}", f"events {wid} 0", f"snapshot {wid} {head}"]:
+            self.assertEqual(self.request(key + cmd.encode()), b"forbidden\n")
+        self.ok("revoke", wid)
+        self.agent(key, "scope", denied=True)
+        second = self.ok("grant", wid, "60").encode()
+        self.assertNotEqual(second, key)
+        self.ok("stop")
+        old.wait(timeout=5)
+        self.start()
+        self.agent(second, "scope", denied=True)
+        audit = (self.root / "events.log").read_bytes()
+        self.assertIn(b"op=grant", audit)
+        self.assertIn(b"op=revoke", audit)
+        for secret in [key, second, self.key]:
+            self.assertNotIn(secret.strip(), audit)
+
+    def edit_fixture(self):
+        install = self.root / "bin"
+        install.mkdir(mode=0o700)
+        import shutil
+        self.binary = Path(shutil.copy(self.binary, install))
+        worker = Path(__file__).parent / "src/execution/worker.rs"
+        subprocess.run(["rustc", "--edition=2024", "-O", "-Cpanic=abort", worker,
+                        "-o", install / "raos-edit"], check=True, timeout=30)
+        original = self.sample() / "note"
+        original.write_bytes(b"private input\n")
+        original.chmod(0o600)
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        key = self.ok("grant", wid, "60").encode()
+        return server, wid, head, key, original
+
+    def wait_run(self, run, expected):
+        for _ in range(200):
+            state = self.ok("status-run", run).split()[2]
+            if state == expected:
+                return
+            self.assertIn(state, ["accepted", "running", "stopping"])
+            time.sleep(.015)
+        self.fail(f"run stuck in {state}")
+
+    def test_run_publishes_only_reviewable_branch_and_replays(self):
+        old, wid, head, key, original = self.edit_fixture()
+        reply = self.agent(key, "run", wid, head, "5000")
+        self.assertRegex(reply, r"^run [0-9a-f]{32}\n$")
+        run = reply.split()[1]
+        self.assertIn(self.agent(key, "status-run", run).split()[2], ["accepted", "running"])
+        self.assertIn(b"busy", self.command("snapshot", wid, head).stderr)
+        self.agent(key, "run", wid, head, "5000", denied=True)
+        self.wait_run(run, "completed")
+        result = self.agent(key, "result", run)
+        self.assertNotIn("private input", result)
+        self.assertEqual(result.splitlines()[1:], ["M note"])
+        _, rid, parent, checkpoint, child, revision = result.splitlines()[0].split()
+        self.assertEqual((rid, parent), (run, wid))
+        self.assertNotEqual(wid, child)
+        self.assertIn(checkpoint, self.ok("history", wid))
+        self.assertIn(revision, self.ok("history", child))
+        tree = self.root / "workspaces"
+        self.assertEqual((tree / wid / "tree/note").read_bytes(), original.read_bytes())
+        self.assertEqual((tree / child / "tree/note").read_bytes(), b"private input\nedited by Workbench\n")
+        self.assertEqual((tree / child / "tree/src/data").read_bytes(), b"original\x00")
+        rows = [r for r in self.events(wid) if r.get("run") == run]
+        self.assertEqual([r["result"] for r in rows], ["accepted", "running", "exited", "succeeded"])
+        self.assertNotEqual(rows[0]["subject"], "owner")
+        self.assertEqual(rows[-1]["output_revision"], revision)
+        self.ok("stop")
+        old.wait(timeout=5)
+        self.start()
+        self.assertEqual(self.ok("result", run), result)
+        self.ok("promote", wid, child, revision)
+        self.assertEqual((tree / wid / "tree/note").read_bytes(), b"private input\nedited by Workbench\n")
+        self.assertEqual(original.read_bytes(), b"private input\n")
+
+    def test_run_cancel_is_scoped_reaped_and_audited(self):
+        _, wid, head, key, _ = self.edit_fixture()
+        _, other, foreign, _ = self.ok("create", "sample").split()
+        peer = self.ok("grant", other, "60").encode()
+        self.agent(key, "run", other, foreign, "5000", denied=True)
+        self.agent(key, "run", wid, foreign, "5000", denied=True)
+        for wall in ["0", "5001", "+100", "1.0"]:
+            self.agent(key, "run", wid, head, wall, denied=True)
+        self.assertEqual(len(self.events(wid)), 1)
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "running")
+        for op in ["status-run", "cancel", "result"]:
+            self.agent(peer, op, run, denied=True)
+        self.agent(key, "cancel", run)
+        self.wait_run(run, "cancelled")
+        self.agent(key, "cancel", run)
+        self.agent(key, "result", run, denied=True)
+        rows = [r for r in self.events(wid) if r.get("run") == run]
+        self.assertEqual([r["result"] for r in rows], ["accepted", "running", "stopping", "cancelled"])
+        self.assertEqual(rows[2]["grant"], rows[0]["cancel_grant"])
+        self.assertNotEqual(rows[2]["grant"], rows[0]["grant"])
+        self.assertEqual(len(self.ok("list").splitlines()), 2)
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.ok("cancel", run)
+        self.wait_run(run, "cancelled")
+        rows = [r for r in self.events(wid) if r.get("op") == "cancel"]
+        self.assertEqual(rows[-1]["subject"], "owner")
+
+    def test_run_timeout_revoke_expiry_and_stale_fail_closed(self):
+        _, wid, head, key, original = self.edit_fixture()
+        run = self.agent(key, "run", wid, head, "50").split()[1]
+        self.wait_run(run, "timed_out")
+        rev = self.ok("history", wid).split()[2]
+        new = self.ok("restore", wid, head, rev).split()[2]
+        self.assertEqual(self.request(key + f"run {wid} {head} 5000".encode()), b"stale_revision\n")
+        run = self.agent(key, "run", wid, new, "5000").split()[1]
+        self.wait_run(run, "running")
+        self.assertIn(b"busy", self.command("restore", wid, new, rev).stderr)
+        self.ok("revoke", wid)
+        self.wait_run(run, "denied")
+        self.agent(key, "status-run", run, denied=True)
+        newkey = self.ok("grant", wid, "1").encode()
+        self.agent(newkey, "status-run", run, denied=True)
+        time.sleep(.65)
+        run = self.agent(newkey, "run", wid, new, "5000").split()[1]
+        self.wait_run(run, "denied")
+        self.agent(newkey, "scope", denied=True)
+        fresh = self.ok("grant", wid, "60").encode()
+        run = self.agent(fresh, "run", wid, new, "5000").split()[1]
+        self.wait_run(run, "running")
+        (self.root / "workspaces" / wid / "tree/note").write_bytes(b"drift")
+        self.wait_run(run, "failed")
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        self.assertEqual(original.read_bytes(), b"private input\n")
+        results = [r["result"] for r in self.events(wid)]
+        for expected in ("expired", "revoked", "timed_out", "failed"):
+            self.assertIn(expected, results)
+
+    def test_run_interrupted_supervision_quarantines_writes(self):
+        server, wid, head, key, _ = self.edit_fixture()
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "running")
+        server.kill()
+        server.wait(timeout=5)
+        self.socket.unlink()
+        self.start()
+        self.wait_run(run, "unknown")
+        self.assertIn(b"enforcement_unavailable", self.command("snapshot", wid, head).stderr)
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        self.assertIn(b"enforcement_unavailable", self.command("status").stderr)
+
+    def test_run_refuses_unsafe_or_excess_input_without_history_growth(self):
+        _, wid, head, key, _ = self.edit_fixture()
+        tree = self.root / "workspaces" / wid / "tree"
+        note = tree / "note"
+        note.unlink()
+        note.symlink_to("src/data")
+        self.agent(key, "run", wid, head, "5000", denied=True)
+        note.unlink()
+        note.write_bytes(b"x" * 4096)
+        note.chmod(0o600)
+        self.agent(key, "run", wid, head, "5000", denied=True)
+        note.write_bytes(b"small")
+        (tree / "src/data").write_bytes(b"x" * (1 << 20))
+        self.agent(key, "run", wid, head, "5000", denied=True)
+        self.assertEqual(self.ok("history", wid), "")
+        self.assertEqual(len(self.events(wid)), 1)
+        (tree / "src/data").write_bytes(b"small")
+        (self.binary.parent / "raos-edit").unlink()
+        for _ in range(8):
+            run = self.agent(key, "run", wid, head, "5000").split()[1]
+            self.wait_run(run, "failed")
+        self.agent(key, "run", wid, head, "5000", denied=True)
+        self.assertNotIn("running", [r["result"] for r in self.events(wid)])
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+
+    def test_run_audit_failure_after_worker_exit_prevents_publication(self):
+        self.late_control(audit_failure=True)
+
+    def test_run_cancel_after_worker_exit_before_publication(self):
+        self.late_control(audit_failure=False)
+
+    def late_control(self, audit_failure):
+        server, wid, head, key, _ = self.edit_fixture()
+        self.ok("stop")
+        server.wait(timeout=5)
+        self.config.write_bytes(b"request_timeout_ms=2000\n")
+        self.start()
+        key = self.ok("grant", wid, "60").encode()
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "running")
+        # The serialized service is reading this frame while the independent
+        # supervisor finishes. Cancellation wins before the main-loop commit.
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(str(self.socket))
+            client.sendall(self.key + b"status" if audit_failure else key + f"cancel {run}".encode())
+            time.sleep(.7)
+            audit = self.root / "events.log"
+            if audit_failure:
+                audit.chmod(0o644)
+            client.shutdown(socket.SHUT_WR)
+            self.assertIn(b"enforcement_unavailable" if audit_failure else b"stopping", client.recv(256))
+            audit.chmod(0o600)
+        if audit_failure:
+            self.assertIn(self.ok("status-run", run).split()[2], ["failed", "unknown"])
+        else:
+            self.wait_run(run, "cancelled")
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+
+    def test_run_audit_loss_prevents_publication(self):
+        _, wid, head, key, _ = self.edit_fixture()
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "running")
+        audit = self.root / "events.log"
+        audit.chmod(0o644)
+        self.assertNotEqual(self.command("status").returncode, 0)
+        time.sleep(.65)
+        audit.chmod(0o600)
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        self.wait_run(run, "unknown")
+        self.assertNotEqual(self.command("status").returncode, 0)
+
+    def test_run_recovers_committed_child_before_success_record(self):
+        old, wid, head, key, _ = self.edit_fixture()
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "completed")
+        expected = self.ok("result", run)
+        self.ok("stop")
+        old.wait(timeout=5)
+        # Recreate process interruption just after the child rename.
+        journal = self.root / "events.log"
+        rows = journal.read_bytes().splitlines(keepends=True)
+        self.assertIn(b"result=succeeded", rows[-1])
+        self.assertIn(b"result=committed", rows[-2])
+        self.assertIn(b"result=prepared", rows[-3])
+        data = b"".join(rows[:-2])
+        digest = 14695981039346656037
+        for byte in data:
+            digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+        (self.root / "events.head").write_text(f"v1 {len(data)} {digest}\n")
+        for _ in range(2):
+            server = self.start()
+            self.wait_run(run, "completed")
+            self.assertEqual(self.ok("result", run), expected)
+            self.assertEqual(len(self.ok("list").splitlines()), 2)
+            self.assertEqual([r["result"] for r in self.events(wid)].count("succeeded"), 1)
+            self.ok("stop")
+            server.wait(timeout=5)
 
     def test_events_replay_after_restart_and_restore(self):
         self.sample()

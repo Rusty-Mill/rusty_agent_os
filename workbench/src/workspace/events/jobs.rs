@@ -3,8 +3,12 @@ use super::{Journal, Log, corrupt, field, fresh_id, now, valid_id};
 use crate::workspace::valid_source;
 use std::collections::HashMap;
 use std::io;
+mod views;
+pub(crate) use views::Published;
 
 pub(crate) struct Start<'a> {
+    pub cancel: &'a str,
+    pub until_ms: u128,
     pub workspace: &'a str,
     pub run: &'a str,
     pub subject: &'a str,
@@ -54,13 +58,14 @@ pub(super) struct Run {
     binding: String,
     state: State,
     captured: [bool; 2],
+    published: Option<Published>,
 }
 
 enum State {
     Accepted,
     Running,
     Exited(i32),
-    Failed,
+    Failed(String),
     Completed(String),
     Stopping(String),
 }
@@ -84,6 +89,7 @@ pub(super) fn index(runs: &mut HashMap<String, Run>, wid: &str, row: &str) -> io
                 binding: format!("request_id={binding}"),
                 state: State::Accepted,
                 captured: [false; 2],
+                published: None,
             },
         );
     } else {
@@ -98,7 +104,7 @@ pub(super) fn index(runs: &mut HashMap<String, Run>, wid: &str, row: &str) -> io
             }
             "stopping" => run.state = State::Stopping(field(row, "cause=")?.into()),
             "failed" | "cancelled" | "revoked" | "expired" | "timed_out" => {
-                run.state = State::Failed
+                run.state = State::Failed(result.into())
             }
             "succeeded" => run.state = State::Completed(field(row, "output_revision=")?.into()),
             "captured" => {
@@ -157,6 +163,8 @@ impl Journal {
 
     pub(crate) fn accept(&self, start: Start<'_>) -> io::Result<String> {
         let Start {
+            cancel,
+            until_ms,
             workspace,
             run,
             subject,
@@ -169,16 +177,22 @@ impl Journal {
         if ![workspace, run, revision].into_iter().all(valid_id)
             || ![subject, grant, tool].into_iter().all(valid_source)
             || wall_ms == 0
+            || !valid_source(cancel)
+            || cancel == grant
             || log.runs.contains_key(run)
         {
             return Err(corrupt());
         }
         let request = fresh_id()?;
         let binding = format!(
-            "request_id={request} subject={subject} grant={grant} op=start target={workspace} run={run} tool={tool} revision={revision} wall_ms={wall_ms}"
+            "request_id={request} subject={subject} grant={grant} op=start target={workspace} run={run} tool={tool} revision={revision} wall_ms={wall_ms} issuer=service cancel_grant={cancel} until_ms={until_ms}"
         );
         let row = log.job_row(workspace, &binding, "decision result=accepted")?;
         log.append(&row)?;
+        #[cfg(test)]
+        if super::tests::LOSE_ANCHOR_AFTER_ACCEPT.replace(false) {
+            std::fs::rename(log.root.join(super::HEAD), log.root.join("held.head")).unwrap();
+        }
         Ok(request)
     }
 
@@ -191,8 +205,9 @@ impl Journal {
         let fact = match (&run.state, event) {
             (Accepted | Running, JobEvent::CancelRequested { subject, grant })
                 if valid_source(grant)
-                    && field(binding, "subject=")? == subject
-                    && field(binding, "grant=")? != grant =>
+                    && ((subject == "owner" && grant == "owner")
+                        || (field(binding, "subject=")? == subject
+                            && field(binding, "cancel_grant=")? == grant)) =>
             {
                 cancel_binding = format!(
                     "request_id={} subject={subject} grant={grant} op=cancel target={id} run={id} start_request_id={}",
@@ -216,7 +231,11 @@ impl Journal {
             (Running, JobEvent::Exit(status)) => format!("exit result=exited status={status}"),
             (Accepted | Running | Exited(_), JobEvent::Failed) => "lifecycle result=failed".into(),
             (Exited(0), JobEvent::Completed { revision }) if valid_id(revision) => {
-                format!("lifecycle result=succeeded output_revision={revision}")
+                let mut fact = format!("lifecycle result=succeeded output_revision={revision}");
+                if let Some(p) = &run.published {
+                    fact.push_str(&format!(" child={} checkpoint={}", p.child, p.checkpoint));
+                }
+                fact
             }
             (Completed(revision), JobEvent::Verification { verifier, passed })
                 if valid_source(verifier) && field(&run.binding, "subject=")? != verifier =>

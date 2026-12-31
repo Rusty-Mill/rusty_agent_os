@@ -71,12 +71,21 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
     let guard = fs::File::open(root)?;
     guard.try_lock()?;
     let store = workspace::Store::open(root)?;
+    let mut controller = workspace::runs::Controller::open(&store)?;
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let bound = fs::symlink_metadata(path)?;
     writeln!(io::stdout(), "ready")?;
     loop {
-        let (mut stream, _) = listener.accept()?;
+        controller.poll(&store);
+        listener.set_nonblocking(controller.active())?;
+        let (mut stream, _) = match listener.accept() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            other => other?,
+        };
         let Ok(request) = frame(&mut stream, budget, 192) else {
             continue;
         };
@@ -85,17 +94,23 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
         if request.len() >= 128
             && !matches!(
                 body.split(|b| *b == b' ').next(),
-                Some(b"snapshot" | b"diff" | b"branch" | b"restore" | b"promote")
+                Some(b"snapshot" | b"diff" | b"branch" | b"restore" | b"promote" | b"run")
             )
         {
             continue;
         }
         let result;
         let reply: &[u8] = match owner.authenticate(&request) {
-            None => store.unauthenticated(),
-            Some(b"status") if store.events.ready().is_err() => b"enforcement_unavailable\n",
+            None => {
+                result = controller.agent(&store, &request);
+                result.as_bytes()
+            }
+            Some(b"status") if controller.quarantine || controller.ready(&store).is_err() => {
+                b"enforcement_unavailable\n"
+            }
             Some(b"status") => b"running\n",
             Some(b"stop") => {
+                controller.shutdown(&store);
                 let current = fs::symlink_metadata(path)?;
                 if !current.file_type().is_socket()
                     || (bound.dev(), bound.ino()) != (current.dev(), current.ino())
@@ -109,7 +124,7 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
                 return Ok(());
             }
             Some(command) => {
-                result = store.request(command);
+                result = controller.owner(&store, command, &owner);
                 result.as_bytes()
             }
         };
@@ -127,7 +142,9 @@ fn run() -> io::Result<()> {
             "usage: raosd serve|status|stop|list PRIVATE_DIR or \
              raosd create|inspect|history|evidence PRIVATE_DIR ID or raosd branch PRIVATE_DIR ID REV or \
              raosd events PRIVATE_DIR ID AFTER or raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
-             raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV",
+             raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV or \
+             raosd grant PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
+             raosd run PRIVATE_DIR ID HEAD WALL_MS or raosd status-run|cancel|result PRIVATE_DIR RUNID",
         )
     };
     let op = args.next().ok_or_else(usage)?;
@@ -139,7 +156,8 @@ fn run() -> io::Result<()> {
         Some("serve") if args.next().is_none() => serve(root, timeout(root)?, OwnerKey::read()?),
         Some(
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
-            | "diff" | "branch" | "evidence" | "restore" | "promote" | "events"),
+            | "diff" | "branch" | "evidence" | "restore" | "promote" | "events" | "grant"
+            | "revoke" | "scope" | "run" | "status-run" | "result" | "cancel"),
         ) => {
             let mut command = cmd.to_owned();
             for arg in args {
@@ -172,7 +190,8 @@ fn run() -> io::Result<()> {
             match (cmd, reply) {
                 (
                     "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
-                    | "evidence" | "restore" | "promote" | "events",
+                    | "evidence" | "restore" | "promote" | "events" | "grant" | "revoke" | "scope"
+                    | "run" | "status-run" | "result" | "cancel",
                     response,
                 ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);
@@ -180,6 +199,7 @@ fn run() -> io::Result<()> {
                 }
                 (_, "invalid_request\n") => Err(io::Error::other("invalid_request")),
                 (_, "forbidden\n") => Err(io::Error::other("forbidden")),
+                (_, "busy\n") => Err(io::Error::other("busy")),
                 (_, "stale_revision\n") => Err(io::Error::other("stale_revision")),
                 (_, "enforcement_unavailable\n") => {
                     Err(io::Error::other("enforcement_unavailable"))
