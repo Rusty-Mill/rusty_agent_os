@@ -10,7 +10,7 @@ let inventory = [];
 let data = newData(null);
 let timer;
 let request;
-let cancellation;
+const cancellations = new Map();
 let previewRequest;
 
 function canCancel(run) {
@@ -30,6 +30,12 @@ function clearPreview() {
   delete panel.dataset.run;
   panel.hidden = true;
   panel.replaceChildren();
+}
+
+function renderCancellation() {
+  const action = cancellations.get(selectedRun);
+  $('cancel-run').disabled = Boolean(action?.disabled);
+  $('run-action').textContent = action?.message ?? '';
 }
 
 function el(tag, text) {
@@ -86,7 +92,14 @@ function render() {
   const run = runs.find(item => item.id === selectedRun);
   selectedRun = run?.id ?? null;
   $('cancel-run').hidden = !canCancel(run);
-  $('cancel-run').disabled = Boolean(cancellation);
+  // A successful POST can precede the terminal event by a poll or more.
+  for (const item of runs) {
+    if (['succeeded', 'failed', 'cancelled', 'timed_out', 'denied'].includes(item.state)) {
+      cancellations.get(item.id)?.controller.abort();
+      cancellations.delete(item.id);
+    }
+  }
+  renderCancellation();
   $('preview-run').hidden = !canPreview(run);
   if (!canPreview(run) || $('review-details').dataset.run !== run?.id) clearPreview();
   const title = {graph: 'Relationship graph', inventory: 'Inventory', timeline: 'Timeline'};
@@ -198,8 +211,8 @@ function cancelRefresh() {
 
 function lock(message, focus = false) {
   cancelRefresh();
-  cancellation?.abort();
-  cancellation = null;
+  for (const action of cancellations.values()) action.controller.abort();
+  cancellations.clear();
   clearPreview();
   $('run-action').textContent = '';
   session = null;
@@ -353,36 +366,33 @@ $('preview-run').addEventListener('click', async () => {
 });
 $('cancel-run').addEventListener('click', async () => {
   const run = visibleRuns(data).find(item => item.id === selectedRun);
-  if (!session || cancellation || $('console').hidden || !canCancel(run)) return;
+  if (!session || $('console').hidden || !canCancel(run) || cancellations.get(run.id)?.disabled) return;
   if (!confirm(`Request cancellation of run ${run.id}?`)) return;
   const controller = new AbortController();
-  cancellation = controller;
-  $('cancel-run').disabled = true;
-  $('run-action').textContent = `Requesting cancellation of ${run.id}…`;
+  const action = {controller, disabled: true, message: `Requesting cancellation of ${run.id}…`};
+  cancellations.set(run.id, action);
+  renderCancellation();
   try {
     const result = await withDeadline(controller, 12000, signal =>
       get(`/api/runs/${run.id}/cancel`, session, signal, 'POST'));
-    if (cancellation !== controller) return;
+    if (cancellations.get(run.id) !== action) return;
     if (result.run !== run.id || !['stopping', 'completed', 'failed', 'cancelled',
       'timed_out', 'denied'].includes(result.state)) throw new Error('unavailable');
-    $('run-action').textContent = result.state === 'stopping'
+    action.message = result.state === 'stopping'
       ? `Stop requested for ${run.id}. Check the timeline for the final outcome.`
       : `Run ${run.id} is already ${result.state}. No result was undone.`;
   } catch (error) {
-    if (cancellation !== controller) return;
+    if (cancellations.get(run.id) !== action) return;
     if (error.message === 'unauthenticated') {
       lock('Browser authentication denied.', true);
       return;
     }
-    $('run-action').textContent = error.message === 'forbidden'
+    action.disabled = false;
+    action.message = error.message === 'forbidden' || error.message === 'service_denied'
       ? `Cancellation denied for ${run.id}.`
       : `Cancellation outcome for ${run.id} is unavailable. Check the timeline or CLI before retrying.`;
-  } finally {
-    if (cancellation === controller) {
-      cancellation = null;
-      $('cancel-run').disabled = false;
-    }
   }
+  if (selectedRun === run.id) renderCancellation();
 });
 $('workspaces').addEventListener('change', event => select(event.target.value));
 for (const tab of views) tab.addEventListener('click', () => {
