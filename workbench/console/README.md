@@ -45,7 +45,10 @@ new owner key, stop and relaunch the console with that key.
   recorded target parent revision, saved child head and both heads at the time
   of the request. Differences flag a stale head; matching IDs do not rule out
   unsaved live changes. Single-file changes are `M note` (`edit-note`)
-  or `M src/main.rs` (`edit-usage` or `edit-comment`). `edit-pair` shows
+  or `M src/main.rs` (`edit-usage`, `edit-comment` or `edit-version`).
+  For `edit-version`, the page renders the fixed Rust insertion as text from
+  the selected flag (`--version` or `-V`). It is marked unverified; a usage
+  receipt cannot establish that a version change works. `edit-pair` shows
   both additions: above `pub fn validate_root` in `src/config.rs` and above
   `fn main` in `src/main.rs`. Accept or reject **both files** in one decision.
   No arbitrary file contents are served. [Comment previews](../../docs/workbench/comment.md)

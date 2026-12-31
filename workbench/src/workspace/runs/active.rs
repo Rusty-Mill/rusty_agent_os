@@ -259,6 +259,7 @@ pub(super) fn start(
         grant: &g.id,
         tool: edit.tool(),
         comments: edit.comments(),
+        version: edit.version(),
         revision: &state.head,
         wall_ms: ms,
         cancel: &cancel,

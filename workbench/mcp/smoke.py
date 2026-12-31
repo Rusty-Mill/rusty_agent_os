@@ -47,9 +47,9 @@ async def wait(client, rid, expected):
         await asyncio.sleep(.025)
 
 
-async def exercise(binary, root, key, revoke=None, *, profile='edit-note'):
+async def exercise(binary, root, key, revoke=None, *, profile='edit-note', flag=None):
     change = {'edit-note': 'M note', 'edit-usage': 'M src/main.rs', 'edit-comment': 'M src/main.rs',
-              'edit-pair': 'M src/config.rs\nM src/main.rs'}[profile]
+              'edit-version': 'M src/main.rs', 'edit-pair': 'M src/config.rs\nM src/main.rs'}[profile]
     server = StdioServerParameters(command=sys.executable,
         args=['-I', '-S', str(ADAPTER), str(binary), str(root), str(key)])
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
@@ -68,6 +68,17 @@ async def exercise(binary, root, key, revoke=None, *, profile='edit-note'):
         if profile != 'edit-comment':
             await call(client, 'run', dict(launch, text=pair['main_text']), denied=True)
         texts = {'edit-comment': {'text': pair['main_text']}, 'edit-pair': pair}.get(profile, {})
+        if profile == 'edit-version':
+            field = schema['properties'].get('flag', {})
+            check(field.get('type') == 'string' and field.get('enum') == ['--version', '-V'],
+                  'wrong version flag schema')
+            await call(client, 'run', launch, denied=True)
+            for bad in ['--version\n', ' -V', '-v', '--version --help', '', True, None, ['-V']]:
+                await call(client, 'run', dict(launch, flag=bad), denied=True)
+            launch['flag'] = flag
+            await call(client, 'run', dict(launch, text=pair['main_text']), denied=True)
+        else:
+            await call(client, 'run', dict(launch, flag='-V'), denied=True)
         launch.update(texts)
         for field in texts:
             await call(client, 'run', {k: v for k, v in launch.items() if k != field}, denied=True)

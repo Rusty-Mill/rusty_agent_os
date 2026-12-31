@@ -13,6 +13,7 @@ pub(crate) struct Start<'a> {
     pub run: &'a str,
     pub subject: &'a str,
     pub grant: &'a str,
+    pub version: Option<crate::execution::Version>,
     pub comments: Vec<crate::execution::Comment>,
     pub tool: &'a str,
     pub revision: &'a str,
@@ -172,6 +173,7 @@ impl Journal {
             grant,
             tool,
             comments,
+            version,
             revision,
             wall_ms,
         } = start;
@@ -189,6 +191,10 @@ impl Journal {
         let mut binding = format!(
             "request_id={request} subject={subject} grant={grant} op=start target={workspace} run={run} tool={tool} revision={revision} wall_ms={wall_ms} issuer=service cancel_grant={cancel} until_ms={until_ms}"
         );
+        if let Some(version) = version {
+            binding.push_str(" flag=");
+            binding.push_str(version.flag());
+        }
         if !comments.is_empty() {
             // Preserve request order and the existing single-sentence encoding.
             binding.push_str(" comment=");

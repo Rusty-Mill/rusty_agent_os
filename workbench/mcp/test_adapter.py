@@ -33,6 +33,8 @@ profile = root / 'profile'
 tool = profile.read_text() if profile.exists() else 'edit-note'
 if op == 'scope' and not args:
     print('scope', ws, head, tool)
+elif op == 'run' and tool == 'edit-version' and args[:3] == [ws, head, '5000'] and args[3:] in (['--version'], ['-V']):
+    print('run', rid)
 elif op == 'run' and tool == 'edit-comment' and args == [ws, head, '5000', 'Handles command line requests.']:
     print('run', rid)
 elif op == 'run' and tool == 'edit-pair' and args == [ws, head, '5000',
@@ -158,6 +160,17 @@ class Adapter(unittest.TestCase):
                     self.assertFalse(tools)
                     self.assertTrue(scope['result']['isError'])
         self.assertEqual((self.root / 'calls').read_text().splitlines(), ['scope'] * 8)
+
+    def test_version_sdk(self):
+        (self.root / 'profile').write_text('edit-version')
+        for flag in ('--version', '-V'):
+            ids = asyncio.run(smoke.exercise(self.binary, self.root, self.key,
+                                             profile='edit-version', flag=flag))
+            self.assertEqual(ids, tuple(c * 32 for c in 'cadef'))
+        calls = (self.root / 'calls').read_text().splitlines()
+        runs = [line for line in calls if line.startswith('run ')]
+        self.assertEqual(len(runs), 6)  # foreign, stale and valid for each flag
+        self.assertEqual([line.split()[-1] for line in runs], ['--version'] * 3 + ['-V'] * 3)
 
     def test_comment_sdk(self):
         (self.root / 'profile').write_text('edit-comment')

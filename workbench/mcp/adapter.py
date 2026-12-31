@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ID = '[0-9a-f]{32}'
-SCOPE = re.compile(f'scope {ID} {ID} (edit-note|edit-usage|edit-comment|edit-pair)\n?')
+SCOPE = re.compile(f'scope {ID} {ID} (edit-note|edit-usage|edit-comment|edit-pair|edit-version)\n?')
 IDENTIFIER = {'type': 'string', 'pattern': f'^{ID}$'}
 RUN_ID = {'run_id': IDENTIFIER}
 WALL = {'type': 'integer', 'minimum': 1, 'maximum': 5000}
@@ -32,7 +32,8 @@ def sentence(target):
 
 
 # Field order here is the CLI argument order, independent of JSON key order.
-RUN_TEXT = {
+RUN_FIELDS = {
+    'edit-version': {'flag': {'type': 'string', 'enum': ['--version', '-V']}},
     'edit-comment': {'text': sentence('main')},
     'edit-pair': {'main_text': sentence('src/main.rs fn main'),
                   'config_text': sentence('src/config.rs pub fn validate_root')},
@@ -43,7 +44,7 @@ def catalog(profile):
     tools = []
     for name, (description, fields) in TOOLS.items():
         if name == 'run':
-            fields = dict(fields, **RUN_TEXT.get(profile, {}))
+            fields = dict(fields, **RUN_FIELDS.get(profile, {}))
         tools.append({'name': name, 'description': description.format(profile=profile), 'inputSchema': {
             'type': 'object', 'properties': fields, 'required': list(fields),
             'additionalProperties': False,
@@ -71,9 +72,9 @@ def arguments(name, values):
     fields = TOOLS[name][1]
     extra = values.keys() - fields.keys()
     if name == 'run' and extra:
-        for texts in RUN_TEXT.values():
-            if extra == texts.keys():
-                fields = dict(fields, **texts)
+        for profile_fields in RUN_FIELDS.values():
+            if extra == profile_fields.keys():
+                fields = dict(fields, **profile_fields)
                 break
     if values.keys() != fields.keys():
         raise ValueError
@@ -82,6 +83,9 @@ def arguments(name, values):
         value = values[field]
         if field == 'wall_ms':
             if type(value) is not int or not 1 <= value <= 5000:
+                raise ValueError
+        elif field == 'flag':
+            if value not in fields[field]['enum']:
                 raise ValueError
         elif field in extra:
             if not isinstance(value, str) or len(value) > MAX_TEXT or not SENTENCE.fullmatch(value):
@@ -121,7 +125,7 @@ class Session:
                 raise ValueError
             if listing:
                 return {'tools': catalog(match[1])}
-            if name == 'run' and extra != RUN_TEXT.get(match[1], {}).keys():
+            if name == 'run' and extra != RUN_FIELDS.get(match[1], {}).keys():
                 raise ValueError
             text = scope if name == 'scope' else self.cli(name, *args)
             error = False

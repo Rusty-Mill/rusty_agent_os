@@ -12,6 +12,28 @@ import unittest
 
 
 class PreviewTest(unittest.TestCase):
+    def test_version_requires_exact_flag_after_main_only(self):
+        import serve
+        run = 'a' * 32
+        header = f'preview {run}' + (' ' + 'b' * 32) * 8
+        main = 'M src/main.rs'
+        for flag in ('--version', '-V'):
+            rows = [header, main, 'version ' + flag]
+            preview = serve.run_preview(rows, run)
+            self.assertEqual(preview['flag'], flag)
+            self.assertEqual(preview['changes'], [main])
+            self.assertNotIn('independent', preview)
+            self.assertEqual(serve.run_preview(rows + ['review rejected'], run), dict(preview, rejected=True))
+        version = 'version -V'
+        for tail in [['M note', version], ['M src/config.rs', main, version], [main, version, version],
+                     [main, 'review rejected', version], [main, version, 'review accepted'],
+                     [main, version, '+// Workbench: Handles requests.'], [main, version, 'verified']]:
+            with self.assertRaises(serve.Unavailable):
+                serve.run_preview([header, *tail], run)
+        for bad in ['version', 'version -v', 'version --version\r', 'version  -V', 'version -V extra']:
+            with self.assertRaises(serve.Unavailable):
+                serve.run_preview([header, main, bad], run)
+
     def test_pair_requires_both_paths_and_both_sentences_in_wire_order(self):
         import serve
         run = 'a' * 32

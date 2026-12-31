@@ -31,6 +31,7 @@ fn start(run: &str) -> Start<'_> {
         until_ms: 1000,
         tool: "check",
         comments: vec![],
+        version: None,
         revision: REV,
         wall_ms: 200,
     }

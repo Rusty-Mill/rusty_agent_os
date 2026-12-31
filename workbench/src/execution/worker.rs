@@ -124,6 +124,8 @@ fn main() {
         let replacement = match go {
             b'G' => SUFFIX,
             b'U' => profile::USAGE,
+            b'V' => profile::VERSION_LONG,
+            b'v' => profile::VERSION_SHORT,
             b'C' => {
                 // One bounded pipe write from the supervisor; short reads fail its exact check.
                 let n = syscall(0, 0, comment.as_mut_ptr(), comment.len());

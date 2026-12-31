@@ -12,6 +12,29 @@ const load = async () => {
 const wid = 'a'.repeat(32), run = 'b'.repeat(32), other = 'c'.repeat(32);
 const event = (seq, fields = {}) => ({workspace: wid, seq: String(seq), ...fields});
 
+test('version review shows only the selected Rust insertion, never usage evidence', async () => {
+  const {versionReview, usageProof} = await load();
+  const base = {changes: ['M src/main.rs'], independent: {checks: {}}};
+  for (const flag of ['--version', '-V']) {
+    const preview = {...base, flag};
+    assert.equal(usageProof(preview), null);
+    const review = versionReview(preview, 'edit-version');
+    assert.match(review.label, /src\/main\.rs/);
+    assert.ok(review.label.includes(flag));
+    assert.equal(review.code, `    if op == "${flag}" && args.len() == 0 {
+        println!("raosd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+`);
+    assert.match(review.status, /Unverified/);
+    assert.throws(() => versionReview(preview, 'edit-usage'));
+  }
+  assert.equal(versionReview(base, 'edit-usage'), null);
+  for (const flag of [undefined, '-v', '--version\n', '<script>']) {
+    assert.throws(() => versionReview({...base, flag}, 'edit-version'));
+  }
+});
+
 test('pair review labels each untrusted addition and decides both together', async () => {
   const {pairReview, usageProof} = await load();
   const pair = {config: '// Workbench: Checks the root.', main: '// Workbench: Handles requests.'};

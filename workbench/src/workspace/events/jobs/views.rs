@@ -38,9 +38,14 @@ impl Log {
             let comment = field(&run.binding, "comment=")
                 .ok()
                 .map(|s| s.replace('_', " "));
+            let flag = field(&run.binding, "flag=").ok();
+            let tool = field(&run.binding, "tool=")?;
+            if (tool == "edit-version") != flag.is_some() || (flag.is_some() && comment.is_some()) {
+                return Err(corrupt());
+            }
             run.published = Some(Published {
-                edit: crate::execution::Edit::parse(field(&run.binding, "tool=")?)
-                    .and_then(|edit| edit.bind(comment.as_deref()))
+                edit: crate::execution::Edit::parse(tool)
+                    .and_then(|edit| edit.bind(flag.or(comment.as_deref())))
                     .ok_or_else(corrupt)?,
                 parent: run.workspace.clone(),
                 checkpoint: field(row, "checkpoint=")?.into(),
@@ -84,9 +89,11 @@ impl Journal {
             let Some(p) = run.published.as_ref().filter(|p| p.child == child) else {
                 return false;
             };
-            // A pair child cannot bypass checked acceptance via generic promote,
-            // including through a new checkpoint of just one of its edits.
-            if matches!(p.edit, crate::execution::Edit::Pair(_)) {
+            // Require exact acceptance even for a new checkpoint of the child.
+            if matches!(
+                p.edit,
+                crate::execution::Edit::Pair(_) | crate::execution::Edit::Version(_)
+            ) {
                 p.rejected || review != Some(id.as_str()) || p.output != revision
             } else {
                 p.rejected && p.output == revision

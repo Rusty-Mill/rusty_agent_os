@@ -74,9 +74,25 @@ export function pairReview({pair}) {
   };
 }
 
+export function versionReview({flag}, tool) {
+  if (flag === undefined && tool !== 'edit-version') return null;
+  if ((tool && tool !== 'edit-version') || !['--version', '-V'].includes(flag)) {
+    throw new Error('Invalid version preview');
+  }
+  return {
+    label: `src/main.rs · insert after reading op · ${flag}`,
+    code: `    if op == "${flag}" && args.len() == 0 {
+        println!("raosd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+`,
+    status: 'Unverified. No independent build or test evidence for this version change.',
+  };
+}
+
 export function usageProof(preview) {
   const proof = preview.independent;
-  if (!proof || preview.added !== undefined || preview.rejected || preview.parent_head !== preview.target ||
+  if (!proof || preview.flag !== undefined || preview.added !== undefined || preview.rejected || preview.parent_head !== preview.target ||
       preview.child_head !== preview.source_head || preview.changes.length !== 1 ||
       preview.changes[0] !== 'M src/main.rs') return null;
   const c = proof.checks;
