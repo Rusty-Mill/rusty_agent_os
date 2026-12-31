@@ -1,0 +1,136 @@
+"""HTTP acceptance against the real local daemon and disposable workspaces."""
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import selectors
+import subprocess
+import tempfile
+import threading
+import unittest
+
+
+class ConsoleTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        config = self.root / 'workbench.conf'
+        config.write_text('request_timeout_ms=250\n')
+        config.chmod(0o600)
+        sample = self.root / 'approved' / 'example'
+        sample.mkdir(parents=True, mode=0o700)
+        sample.parent.chmod(0o700)
+        (sample / 'note').write_text('fixture\n')
+        self.key = secrets.token_hex(32).encode() + b'\n'
+        self.browser_code = secrets.token_hex(32)
+        self.binary = Path(os.environ['RAOSD']).resolve()
+        self.start_daemon()
+        self.assertTrue(Path(__file__).with_name('serve.py').is_file(),
+                        'owner console entry point is not implemented')
+        import serve
+        server = serve.Console(self.root, self.key, self.browser_code)
+        self.assertEqual(server.socket.getsockname()[0], '127.0.0.1')
+        self.port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        self.addCleanup(self.close_console, server, thread)
+
+    def start_daemon(self):
+        proc = subprocess.Popen([self.binary, 'serve', self.root], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.reap, proc)
+        proc.stdin.write(self.key)
+        proc.stdin.close()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            self.assertTrue(selector.select(5), 'daemon did not respond')
+        self.assertEqual(proc.stdout.readline(), b'ready\n')
+        self.daemon = proc
+
+    @staticmethod
+    def reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+
+    @staticmethod
+    def close_console(server, thread):
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        if thread.is_alive():
+            raise RuntimeError('console did not stop')
+
+    def cli(self, op, *args):
+        return subprocess.run([self.binary, op, self.root, *args], input=self.key,
+                              check=True, capture_output=True, timeout=5).stdout.decode()
+
+    def get(self, path, *, auth=True, method='GET', **headers):
+        if auth:
+            headers.setdefault('Authorization', 'Bearer ' + self.browser_code)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request(method, path, headers=headers)
+            response = conn.getresponse()
+            self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+            self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+            body = response.read()
+            self.assertNotIn(self.key.strip(), body)
+            self.assertNotIn(self.browser_code.encode(), body)
+            if response.getheader('Content-Type') == 'application/json':
+                body = json.loads(body)
+            return response.status, body
+        finally:
+            conn.close()
+
+    def test_inventory_and_timeline_match_live_cli_after_restart(self):
+        self.assertEqual(self.get('/api/workspaces'), (200, {'workspaces': []}))
+        _, wid, head, _ = self.cli('create', 'example').split()
+        _, other, _, _ = self.cli('create', 'example').split()
+        uri = f'/api/events/{wid}/'
+        expected = {'id': wid, 'head': head, 'source': 'example'}
+        self.assertIn(expected, self.get('/api/workspaces')[1]['workspaces'])
+        status, first = self.get(uri + '0')
+        self.assertEqual((status, first['next'], first['events'][0]['op']), (200, '1', 'create'))
+        self.cli('snapshot', wid, head)
+        self.cli('stop')
+        self.assertEqual(self.daemon.wait(timeout=5), 0)
+        self.assertEqual(self.get(uri + '1'), (503, {'error': 'unavailable'}))
+        self.start_daemon()
+        _, page = self.get(uri + first['next'])
+        cli_row = dict(field.split('=', 1) for field in self.cli('events', wid, '1').splitlines()[0].split())
+        self.assertEqual(page, {'next': '2', 'events': [cli_row]})
+        self.assertNotIn(other, str(page))
+        self.assertEqual(self.get(uri + '2'), (200, {'next': '2', 'events': []}))
+
+    def test_public_shell_contains_no_workspace_data_or_credential(self):
+        _, wid, _, _ = self.cli('create', 'example').split()
+        status, html = self.get('/', auth=False)
+        self.assertEqual(status, 200)
+        self.assertNotIn(wid.encode(), html)
+        for asset in ('/console.css', '/console.mjs', '/model.mjs'):
+            self.assertEqual(self.get(asset, auth=False)[0], 200)
+        self.assertIn(b'Workbench Console', html)
+
+    def test_denials_are_not_an_empty_success_or_an_audit_export(self):
+        self.assertEqual(self.get('/api/workspaces', auth=False)[0], 401)
+        self.assertEqual(self.get('/api/workspaces', Authorization='Bearer invalid')[0], 401)
+        self.assertEqual(self.get('/api/workspaces', Host='example.invalid')[0], 403)
+        self.assertEqual(self.get('/api/workspaces', Origin='https://example.invalid')[0], 403)
+        self.assertEqual(self.get('/api/workspaces', **{'Sec-Fetch-Site': 'same-site'})[0], 403)
+        self.assertEqual(self.get('/api/workspaces', method='POST')[0], 405)
+        self.assertEqual(self.get('/events.log')[0], 404)
+        self.assertEqual(self.get('/api/events/' + '0' * 32 + '/0'), (403, {'error': 'forbidden'}))
+        self.assertEqual(self.get('/api/events/' + '0' * 32 + '/18446744073709551616')[0], 400)
+        journal = self.root / 'events.log'
+        journal.chmod(0o644)
+        self.addCleanup(journal.chmod, 0o600)
+        self.assertEqual(self.get('/api/workspaces')[0], 503)
+
+
+if __name__ == '__main__':
+    unittest.main()

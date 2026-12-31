@@ -1,0 +1,141 @@
+"""Controlled CLI fixture; no model, network or running daemon needed."""
+
+import asyncio
+import json
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import smoke
+
+STUB = r'''
+import os
+from pathlib import Path
+import sys
+
+op, directory, *args = sys.argv[1:]
+root = Path(directory)
+key = sys.stdin.buffer.read()
+assert key == (root / 'agent').read_bytes()
+assert all(key.strip().decode() not in s for s in sys.argv + list(os.environ.values()))
+with (root / 'calls').open('a') as log:
+    print(op, *args, file=log)
+if (root / 'revoked').exists():
+    print('private failure')
+    sys.exit(1)
+ws, head, rid, checkpoint, child, output = (c * 32 for c in 'abcdef')
+counter = root / 'counter'
+pending, expired, active = (c * 32 for c in '123')
+if op == 'scope' and not args:
+    print('scope', ws, head, 'edit-note')
+elif op == 'run' and args == [ws, head, '5000']:
+    index = int(counter.read_text()) if counter.exists() else 0
+    print('run', [rid, pending, active][index])
+    counter.write_text(str(index + 1))
+elif op == 'run' and args == [ws, head, '50']:
+    print('run', expired)
+elif op == 'status-run' and args == [rid]:
+    print('status', rid, 'completed')
+elif op == 'status-run' and args == [expired]:
+    print('status', expired, 'timed_out')
+elif op == 'status-run' and args in ([pending], [active]):
+    stopped = args == [pending] and (root / 'cancelled').exists()
+    print('status', args[0], 'cancelled' if stopped else 'running')
+elif op == 'result' and args == [rid]:
+    print('result', rid, ws, checkpoint, child, output)
+    print('M note')
+elif op == 'cancel' and args == [pending]:
+    (root / 'cancelled').touch()
+    print('status', pending, 'stopping')
+else:
+    print('sensitive CLI diagnostic', file=sys.stderr)
+    print('not for agent')
+    sys.exit(1)
+'''
+
+
+class Adapter(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.key = self.root / 'agent'
+        self.key.write_bytes(secrets.token_hex(32).encode() + b'\n')
+        self.key.chmod(0o600)
+        self.binary = self.root / 'raosd'
+        self.binary.write_text(f'#!{sys.executable} -I\n' + STUB)
+        self.binary.chmod(0o700)
+
+    def invoke(self, data, code=0):
+        result = subprocess.run([sys.executable, '-I', '-S', smoke.ADAPTER, self.binary,
+                                 self.root, self.key], input=data, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, code)
+        self.assertNotIn(self.key.read_bytes().strip(), result.stdout + result.stderr)
+        if not code:
+            self.assertEqual(result.stderr, b'')
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    @staticmethod
+    def request(name, args):
+        return json.dumps({'jsonrpc': '2.0', 'id': 'i', 'method': 'tools/call',
+                           'params': {'name': name, 'arguments': args}}).encode() + b'\n'
+
+    handshake = (b'{"jsonrpc":"2.0","id":0,"method":"initialize","params":'
+                 b'{"protocolVersion":"2025-11-25","capabilities":{},'
+                 b'"clientInfo":{"name":"fixture","version":"1"}}}\n'
+                 b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+
+    def test_closed_schema_and_allowlist(self):
+        launch = dict(workspace='a' * 32, head='b' * 32, wall_ms=1)
+        requests = [self.request('run', {**launch, 'wall_ms': v})
+                    for v in (0, True, 1.0, '1', 5001, None, [], {})]
+        requests += [self.request('run', {**launch, 'workspace': v})
+                     for v in ('a' * 33, 'A' * 32, 'a' * 32 + '\n', '../', None)]
+        requests += [self.request('cancel', {}), self.request('scope', {'root': '/'}),
+                     self.request('promote', {}), self.request('run', []),
+                     self.request('run', {**launch, 'agent': 'other'})]
+        responses = self.invoke(self.handshake + b''.join(requests))[1:]
+        self.assertEqual(len(responses), len(requests))
+        for response in responses:
+            self.assertTrue(response['result']['isError'])
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_framing_and_session_state(self):
+        cancel = self.request('cancel', {'run_id': '1' * 32})
+        invalid = [b'{\n', b'[]\n', b'\xff\n', cancel.replace(b'"i"', b'"i", "id":1'),
+                   cancel.replace(b'"name":', b'"_meta": NaN, "name":')]
+        before, init, *rest = self.invoke(cancel + self.handshake + b''.join(invalid) + cancel)
+        self.assertIn('error', before)
+        self.assertEqual(init['id'], 0)
+        self.assertEqual(len(rest), len(invalid) + 1)
+        for response in rest[:-1]:
+            self.assertIn('error', response)
+        self.assertFalse(rest[-1]['result']['isError'])
+        self.assertEqual((self.root / 'calls').read_text(), 'scope\ncancel ' + '1' * 32 + '\n')
+        self.assertEqual(self.invoke(b' ' * 65536 + cancel, code=1), [])
+
+    def test_key_permissions_format_and_symlink(self):
+        self.key.chmod(0o644)
+        self.assertEqual(self.invoke(self.handshake, code=1), [])
+        self.key.chmod(0o600)
+        self.key.write_bytes(b'A' * 64 + b'\n')
+        self.assertEqual(self.invoke(self.handshake, code=1), [])
+        self.key.write_bytes(b'a' * 64 + b'\n')
+        target = self.key.rename(self.root / 'target')
+        self.key.symlink_to(target)
+        self.assertEqual(self.invoke(self.handshake, code=1), [])
+
+    def test_sdk(self):
+        ids = asyncio.run(smoke.exercise(self.binary, self.root, self.key,
+                                         (self.root / 'revoked').touch))
+        self.assertEqual(ids, tuple(c * 32 for c in 'cadef123'))
+        calls = (self.root / 'calls').read_text().splitlines()
+        self.assertIn('run ' + '0' * 32 + ' ' + 'b' * 32 + ' 5000', calls)
+        self.assertEqual(calls[-6:], ['scope'] * 6)
+
+
+if __name__ == '__main__':
+    unittest.main()

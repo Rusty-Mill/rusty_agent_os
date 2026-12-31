@@ -1,0 +1,35 @@
+:root {color-scheme: dark; font: 16px/1.5 system-ui,sans-serif; color: #eaf3f6; background: #10171c; --line: #445b68; --muted: #b8cbd5; --accent: #88e4d4}
+* {box-sizing: border-box}
+[hidden] {display: none !important}
+header {border-bottom: 1px solid var(--line); display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; padding: 1rem max(4%, 1rem)}
+header span {color: var(--muted)}
+header .tag {margin-left: auto; color: var(--accent); font-size: .9rem}
+main {max-width: 1240px; margin: auto; padding: 1rem max(4%, 1rem)}
+h1, h2, h3 {line-height: 1.25; margin: 0 0 .65rem}
+nav {display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0}
+@media (max-width: 350px) {nav button {padding-inline: .375rem}}
+button, select, input {border: 1px solid var(--line); border-radius: .4rem; min-height: 44px; padding: .45rem .75rem; color: inherit; background: #1b2932; font: inherit}
+button {cursor: pointer; text-align: left}
+button[aria-pressed=true] {border-color: var(--accent); background: #123631}
+:focus-visible {outline: 2px solid white; outline-offset: 2px}
+#login {display: flex; align-items: center; gap: .6rem; flex-wrap: wrap}
+#workspaces {max-width: 100%}
+.frame {display: grid; grid-template-columns: minmax(0, 1fr) minmax(15rem, 30%); border: 1px solid var(--line); border-radius: .6rem; overflow: hidden; margin-top: .75rem}
+#view {min-width: 0; padding: 1.1rem; background: radial-gradient(#273946 1px, transparent 1px) 0 0/18px 18px}
+aside {border-left: 1px solid var(--line); background: #18232b; padding: 1.1rem; min-width: 0}
+.graph {margin: 1.2rem 0; padding-left: 0; list-style: none}
+.graph ul {border-left: 2px solid var(--line); margin-left: 1rem; padding-left: 1.1rem; list-style: none}
+.graph ul li {position: relative; padding-top: .65rem}
+.graph ul li::before {content: ''; position: absolute; width: 1.1rem; border-top: 2px solid var(--line); left: -1.1rem; top: 1.9rem}
+.graph button {position: relative}
+.rows {display: grid; gap: .5rem; padding: 0; list-style: none}
+.rows button {width: 100%}
+.events {padding-left: 1.6rem}
+.events li {margin: .75rem 0; padding-left: .25rem}
+small, .muted, dt {color: var(--muted)}
+button small, .events small {display: block}
+p, dd, li {overflow-wrap: anywhere}
+code, dd {font-family: ui-monospace, monospace}
+dt {font-size: .84rem; margin-top: .7rem}
+dd {margin: 0}
+@media (max-width: 720px) {.frame {grid-template-columns: 1fr} aside {border-left: 0; border-top: 1px solid var(--line)}}
