@@ -137,4 +137,7 @@ label[for=workspaces] {margin-right: .65rem; color: var(--muted)}
   #review-details pre {white-space: pre-wrap; overflow-wrap: anywhere}
 }
 #dashboard-external {padding:var(--pad); border-top:1px solid #354853}
+#dashboard-external .dashboard-row {align-items: end}
+#dashboard-external label {display: grid; gap: .25rem; min-width: 0; flex: 1 1 15rem}
+#dashboard-external label :is(input,select) {width: 100%}
 #dashboard-external textarea {width:100%;box-sizing:border-box;margin:.75rem 0;padding:.7rem;resize:vertical;background:#0f191f;color:inherit;font:inherit;border:1px solid #547482;border-radius:.4rem}

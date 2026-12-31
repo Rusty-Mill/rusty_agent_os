@@ -61,6 +61,29 @@
       <details id="dashboard-external">
         <summary>External agent · Prepare a task brief</summary>
         <p>Local draft only. Use a separately authorized MCP agent. Never include secrets or private files.</p>
+        <form id="dashboard-external-form" class="dashboard-row" autocomplete="off">
+          <label>External profile name
+            <input id="dashboard-external-name" placeholder="Name, e.g. Maple" required spellcheck="false"
+              maxlength="24" pattern="[A-Za-z][A-Za-z0-9_\-]{0,23}" title="Start with a letter. Use letters, digits, underscores or hyphens.">
+          </label>
+          <label>Provider
+            <select id="dashboard-provider" required>
+              <option value="">Choose provider</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="hermes">Hermes</option>
+              <option value="mcp">MCP</option>
+            </select>
+          </label>
+          <button id="dashboard-external-register" type="submit">Register profile</button>
+        </form>
+        <p>Registration saves only the name and provider. It grants no access.</p>
+        <div class="dashboard-row">
+          <label>Brief target
+            <select id="dashboard-target" autocomplete="off"></select>
+          </label>
+          <button id="dashboard-forget" type="button" disabled>Forget profile</button>
+        </div>
         <textarea id="dashboard-task" aria-label="Task for external agent" rows="3" maxlength="800" autocomplete="off" spellcheck="false" placeholder="Describe one task for the selected workspace"></textarea>
         <button id="dashboard-prepare" type="button">Prepare brief</button>
         <p id="dashboard-hint" role="status"></p>

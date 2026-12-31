@@ -60,10 +60,110 @@ function setup() {
   const calls = [], replies = [], prompts = [], opened = [];
   const panel = dashboard.createDashboard(id => nodes.get(id), async (path, signal, method) => {
     calls.push([method, path]);
-    return replies.shift();
+    const reply = replies.shift();
+    return typeof reply === 'function' ? reply() : reply;
   }, item => opened.push(item), () => assert.fail('unexpected lock'), text => prompts.push(text) > 1);
   return {panel, ui, calls, replies, prompts, opened};
 }
+
+const target = {name: 'Maple', provider: 'codex'};
+const registered = {...snapshot, agents: [agent], external: [target]};
+const event = {preventDefault() {}};
+
+test('external registration uses a fixed provider and a unique name, without touching local controls', async () => {
+  const {panel, ui, calls, replies} = setup();
+  replies.push({...registered, external: []}, {ok: true}, registered);
+  await panel.refresh(workspace);
+  for (const [name, provider] of [['Scout', 'codex'], ['bad/name', 'mcp'], ['Maple', 'other'], ['Maple', 'codex'], ['Maple', 'claude']]) {
+    ui('external-name').value = name;
+    ui('provider').value = provider;
+    await ui('external-form').submit(event);
+  }
+  ui('name').value = 'Maple';
+  await ui('form').submit(event);
+  assert.deepEqual(calls, [['GET', '/api/dashboard'], ['POST', '/api/dashboard/external/codex/Maple'], ['GET', '/api/dashboard']]);
+  assert.equal(ui('agent').value, 'Scout');
+  assert.equal(ui('target').value, '');
+  assert.match(ui('target').dataset.options, /Maple.*codex/);
+  panel.lock();
+  assert.equal(ui('external-name').value + ui('provider').value + ui('target').value, '');
+  assert.equal(ui('target').dataset.options, '[]');
+});
+
+test('brief follows an explicit profile across polls but never follows a reassigned name', async () => {
+  const {panel, ui, calls, replies} = setup();
+  const extra = {name: 'Oak', provider: 'hermes'};
+  replies.push(registered, {...registered, external: [extra, target]},
+    {...registered, external: [extra, {...target, provider: 'claude'}]});
+  await panel.refresh(workspace);
+  ui('task').value = 'review';
+  ui('prepare').click();
+  assert.equal(ui('brief').value, dashboard.makeBrief(workspace, 'review'));
+  ui('target').value = 'Maple';
+  ui('target').change();
+  assert.equal(ui('brief').value, '');
+  ui('prepare').click();
+  await panel.refresh(workspace);
+  assert.equal(ui('target').value, 'Maple');
+  assert.match(ui('brief').value, /Maple.*codex/);
+  await panel.refresh(workspace);
+  assert.equal(ui('task').value, 'review');
+  assert.equal(ui('brief').value, '');
+  assert.equal(ui('prepare').disabled, true);
+  ui('prepare').click();
+  assert.equal(ui('brief').value, '');
+  ui('target').value = '';
+  ui('target').change();
+  ui('prepare').click();
+  assert.equal(ui('brief').value, dashboard.makeBrief(workspace, 'review'));
+  assert.ok(calls.every(([method]) => method === 'GET'));
+});
+
+test('forget confirms the exact profile and clears the draft without selecting another profile', async () => {
+  const {panel, ui, calls, replies, prompts} = setup();
+  replies.push(registered, {ok: true}, {...registered, external: [{name: 'Oak', provider: 'mcp'}]});
+  await panel.refresh(workspace);
+  assert.equal(ui('forget').disabled, true);
+  ui('target').value = 'Maple';
+  ui('target').change();
+  ui('task').value = 'review';
+  ui('prepare').click();
+  await ui('forget').click();
+  assert.match(prompts[0], /Maple.*codex/);
+  assert.match(ui('brief').value, /Maple/);
+  assert.equal(calls.length, 1);
+  await ui('forget').click();
+  assert.deepEqual(calls[1], ['POST', '/api/dashboard/forget/codex/Maple']);
+  assert.equal(ui('brief').value, '');
+  assert.equal(ui('forget').disabled, true);
+  assert.equal(ui('prepare').disabled, true);
+  assert.equal(ui('agent').value, 'Scout');
+});
+
+test('unknown or refused external changes require manual refresh; no replay', async () => {
+  for (const result of [null, {ok: false}, () => { throw Object.assign(new Error(), {status: 409}); }]) {
+    const {panel, ui, calls, replies} = setup();
+    replies.push(registered, result, registered);
+    await panel.refresh(workspace);
+    ui('external-name').value = 'Oak';
+    ui('provider').value = 'mcp';
+    await ui('external-form').submit(event);
+    await panel.refresh(workspace);
+    await ui('external-form').submit(event);
+    assert.equal(calls.length, 2);
+    assert.match(ui('status').textContent, /unknown|refused/);
+    assert.doesNotMatch(ui('status').textContent, /grant/);
+    await ui('refresh').click();
+    assert.equal(ui('external-register').disabled, false);
+    assert.deepEqual(calls[2], ['GET', '/api/dashboard']);
+  }
+});
+
+test('only an omitted recipient permits an untargeted brief', () => {
+  for (const invalid of [null, false, {...target, name: '../'}, {...target, provider: 'Codex'}]) {
+    assert.equal(dashboard.makeBrief(workspace, 'review', invalid), '');
+  }
+});
 
 test('discovery stays read-only; registration persists a name, not a grant; lock clears it', async () => {
   const {panel, ui, calls, replies} = setup();
