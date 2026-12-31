@@ -2,7 +2,16 @@
 
 [Index](../README.md) · [Architecture](architecture.md) · [Decisions](decisions/README.md) · [Reuse candidates](ecosystem.md)
 
-**Accepted direction:** deliver a usable Linux Workbench while developing the native kernel independently (D21–D23). The order below is a working plan. Board dates are provisional, not delivery promises. No gate is complete.
+**Accepted direction:** deliver a usable Linux Workbench while developing the native kernel independently (D21–D23). The order below is a working plan. Board dates are provisional, not delivery promises.
+
+### Locally verified
+
+| Track | Acceptance evidence | Not established |
+| --- | --- | --- |
+| [Workbench 0.1/0.2](../README.md#workbench--local-service-2041) | A clean build installed and ran as a non-root service. The owner imported independent copies, restarted, checkpointed, compared, branched and restored. Interruption and stale-promotion checks passed. | This is owner-only management, not a qualified workload host. No agent grants, job isolation, protected request audit or power-loss qualification. |
+| [K0 Worker](k0.md#boot-the-rust-supervisor-2047) | Two fresh offline QEMU boots answered from the userspace Worker with zero resident starts. The invalid-profile boot reported an error and answered from Recovery only. | No physical hardware qualification, untrusted tasks or multi-tenant isolation. |
+
+These are local acceptance results, not release or tracker closure. Runnable setup and checks are in the linked guides; the `AGENTS.md` update remains outstanding.
 
 ## Workbench · MVP 1
 
@@ -44,7 +53,7 @@ No release here requires resident inference, Agent Cloud, a custom kernel, distr
 4. Fail the harness on a panic, timeout, unexpected agent start or missing response. Retain the image ID, configuration and transcripts. Destroy disposable guests after each case.
 5. With the first runnable change, document the toolchain, setup, build and test commands in README.md and AGENTS.md. Verify them from a clean checkout.
 
-**Open before implementation:** agree on the boot protocol, minimum serial interface, target tooling, initial memory layout and the trust boundary of the test guest. The first proof need not support hostile tenants. Do not claim such isolation from a successful boot.
+The [K0 boot guide](k0.md) records the prototype's boot protocol, serial interface, toolchain and initial memory layout. Those choices are scoped to the trusted QEMU demo; they do not settle the design for hostile tenants.
 
 ## Delivery dependencies
 
