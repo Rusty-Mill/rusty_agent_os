@@ -3,10 +3,76 @@
 A portable, headless Rust operating system for resident and external agents.
 The kernel protects resources. Userspace understands agents.
 
-**Planning stage.** The first product is **Rusty Agent OS Workbench**, a
-headless Rust service for Linux with a CLI, MCP and a browser console.
+**Workbench bootstrap.** The Linux service has an owner-only management CLI.
+Agent workloads, managed workspaces, MCP and the browser console are not enabled.
 The native kernel is a parallel track, not a prerequisite for Workbench.
-The platform contracts and host harness are testable; neither is a runnable OS release.
+
+## Workbench · local service (#2041)
+
+Use an unprivileged account reserved for the trusted service and its owner on
+Linux (prefer a dedicated VM). **Never run agents as this user** or give them
+its files, descriptors, processes or owner key. A private directory and a bearer
+key are not isolation from arbitrary code running under the same UID. This is
+management only, not the workspace admission protocol or a qualified job host.
+
+Tested on x86-64 Linux with rustc and Cargo 1.101.0, a system C linker, Bash
+and Python 3.14 (stdlib; use 3.11+). No external crates. From the repository
+root, use a short, executable temporary path on a trusted local filesystem.
+The following Bash example installs into a fresh user prefix, starts the
+foreground daemon, waits for readiness, queries it and stops it:
+
+```bash
+(
+  set -eu
+  set +ax
+  umask 077
+  prefix=$(mktemp -d)
+  run=$(mktemp -d)
+  export CARGO_TARGET_DIR="$prefix/target"
+  cargo build --offline --locked --release --manifest-path workbench/Cargo.toml
+  cargo install --offline --locked --path workbench --root "$prefix"
+  daemon="$prefix/bin/raosd"
+  printf 'request_timeout_ms=1000\n' > "$run/workbench.conf"
+  unset owner_key
+  owner_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+  manage() { printf '%s\n' "$owner_key" | "$daemon" "$1" "$run"; }
+  coproc SERVICE { manage serve; }
+  pid=$SERVICE_PID
+  read -r ready <&"${SERVICE[0]}"
+  test "$ready" = ready
+  manage status  # running
+  manage stop    # stopping
+  wait "$pid"    # verify exit, not just acknowledgment
+  printf 'Installation: %s · configuration: %s\n' "$prefix" "$run"
+)
+```
+
+`raosd serve|status|stop PRIVATE_DIR` reads exactly 64 hex digits, LF and
+EOF from stdin. Generate a fresh random key on each launch and use it only
+for that instance. Supply it by private pipe, never in arguments, files, logs
+or exported variables. Keep tracing off. For a longer run, retain the key in
+the trusted controller until stop. No service manager or global install is required.
+
+- Use an absolute, owner-owned 0700 directory without symlinks or `..`.
+  Ancestors must belong to root or this account and not be writable by others
+  unless sticky. Keep the path stable, with `control.sock` under 108 bytes total.
+- `serve` requires a private 0600 regular `workbench.conf` with just
+  `request_timeout_ms=1000` (100–5000 ms, optional final LF). Invalid settings
+  fail before listening. A duplicate bind fails without removing anything.
+  After an abnormal exit verify the old daemon is gone and use a fresh directory.
+- The only listener is `control.sock` (Unix stream, 0600). One request per
+  connection: key line, exact `status` or `stop` bytes, then write half-close.
+  Replies are LF-terminated `running`, `stopping`, `unauthenticated` or
+  `invalid_request`. Frames of 128 bytes or more and timed-out reads are dropped.
+  The daemon handles one connection at a time; this is not flood protection.
+
+Run unit checks and the installed-binary acceptance suite (including unauthorized
+status/stop, bad configuration, disconnects, restart and socket cleanup):
+
+```sh
+cargo test --offline --locked --manifest-path workbench/Cargo.toml
+python3 -B workbench/test_service.py -v
+```
 
 ## Foundation checks
 

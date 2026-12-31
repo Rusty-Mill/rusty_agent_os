@@ -1,0 +1,139 @@
+#[cfg(not(target_os = "linux"))]
+compile_error!("The Workbench service requires Linux");
+
+use config::{check_socket, timeout, validate_root};
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+mod config;
+
+struct OwnerKey([u8; 65]);
+
+impl OwnerKey {
+    fn read() -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        io::stdin().take(66).read_to_end(&mut bytes)?;
+        if bytes.len() != 65 || bytes[64] != b'\n' || !bytes[..64].iter().all(u8::is_ascii_hexdigit)
+        {
+            return Err(io::Error::other(
+                "expected owner key on stdin (64 hex digits, newline, EOF)",
+            ));
+        }
+        Ok(Self(bytes.try_into().unwrap()))
+    }
+
+    fn authenticate<'a>(&self, frame: &'a [u8]) -> Option<&'a [u8]> {
+        let (key, command) = frame.split_at_checked(self.0.len())?;
+        // Check all bytes instead of stopping at the first difference.
+        let mut diff = 0u8;
+        for (actual, expected) in key.iter().zip(&self.0) {
+            diff |= std::hint::black_box(actual ^ expected);
+        }
+        (diff == 0).then_some(command)
+    }
+}
+
+// One frame per connection, delimited by a write half-close. Recompute the
+// remaining budget on every read so a trickle cannot renew the deadline.
+fn frame(stream: &mut UnixStream, budget: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + budget;
+    let mut data = [0; 128];
+    let mut used = 0;
+    while used < data.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let n = stream.read(&mut data[used..])?;
+        if n == 0 {
+            return Ok(data[..used].to_vec());
+        }
+        used += n;
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn serve(path: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let bound = fs::symlink_metadata(path)?;
+    writeln!(io::stdout(), "ready")?;
+    loop {
+        let (mut stream, _) = listener.accept()?;
+        let Ok(request) = frame(&mut stream, budget) else {
+            continue;
+        };
+        let reply: &[u8] = match owner.authenticate(&request) {
+            None => b"unauthenticated\n",
+            Some(b"status") => b"running\n",
+            Some(b"stop") => {
+                let current = fs::symlink_metadata(path)?;
+                if !current.file_type().is_socket()
+                    || (bound.dev(), bound.ino()) != (current.dev(), current.ino())
+                {
+                    return Err(io::Error::other(
+                        "management socket replaced; refusing cleanup",
+                    ));
+                }
+                fs::remove_file(path)?;
+                let _ = stream.write_all(b"stopping\n");
+                return Ok(());
+            }
+            _ => b"invalid_request\n",
+        };
+        // A disconnected client is not a listener failure.
+        let _ = stream.write_all(reply);
+    }
+}
+
+fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let usage = || io::Error::other("usage: raosd serve|status|stop PRIVATE_DIR");
+    let op = args.next().ok_or_else(usage)?;
+    let root = args.next().ok_or_else(usage)?;
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let root = Path::new(&root);
+    validate_root(root)?;
+    let path = root.join("control.sock");
+    match op.to_str() {
+        Some("serve") => serve(&path, timeout(root)?, OwnerKey::read()?),
+        Some(cmd @ ("status" | "stop")) => {
+            let key = OwnerKey::read()?;
+            check_socket(&path)?;
+            let mut stream = UnixStream::connect(path)?;
+            stream.write_all(&key.0)?;
+            stream.write_all(cmd.as_bytes())?;
+            stream.shutdown(Shutdown::Write)?;
+            let data = frame(&mut stream, Duration::from_secs(6))?;
+            let reply = std::str::from_utf8(&data).unwrap_or_default();
+            match (cmd, reply) {
+                ("status", "running\n") | ("stop", "stopping\n") => {
+                    print!("{reply}");
+                    Ok(())
+                }
+                _ => Err(io::Error::other("management request rejected")),
+            }
+        }
+        _ => Err(usage()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("raosd: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
