@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess as sp
+import sys
 
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 for field in ('Uid', 'Gid', 'Groups', 'CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb', 'NoNewPrivs'):
@@ -15,11 +16,26 @@ assert status['NoNewPrivs'].strip() == '1'
 net = Path('/proc/net/dev').read_text().splitlines()[2:]
 print('interfaces:', net)
 assert [line.split(':')[0].strip() for line in net] == ['lo']
-shutil.copytree('/source', 'workbench')
-os.chdir('workbench')
+if len(sys.argv) == 1:
+    shutil.copytree('/source', 'workbench')
+    for phase in ('build', 'test'):
+        sp.run(['/guard/launch', phase], check=True)
+    sys.exit(0)
+assert int(status['Seccomp']) == 2
+try:
+    os.listdir('/tmp/state')
+except PermissionError:
+    pass
+else:
+    raise RuntimeError('state visible inside sandbox')
+flags = ['--locked', '--offline']
+if sys.argv[1] == 'test':
+    print('cargo test --locked --offline', file=sys.stderr)
+    sp.run(['cargo', 'test', *flags, '--', '--test-threads=1'], check=True)
+    sys.exit(0)
+assert sys.argv[1] == 'build'
 sp.run(['rustc', '-V'], check=True)
 sp.run(['cargo', '-V'], check=True)
-flags = ['--locked', '--offline']
 cli = Path(os.environ['CARGO_TARGET_DIR']) / 'debug/raosd'
 
 
@@ -56,5 +72,3 @@ if Path('/pilot').exists():
     print('negative compile rejected', p.stderr.splitlines()[0])
 else:
     build()
-print('cargo test --locked --offline')
-sp.run(['cargo', 'test', *flags, '--', '--test-threads=1'], check=True)

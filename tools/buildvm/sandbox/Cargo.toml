@@ -1,0 +1,10 @@
+[package]
+name = "sandbox-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rusty_sandbox = { path = "../mill/crates/libs/rusty_sandbox" }

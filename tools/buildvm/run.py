@@ -51,6 +51,15 @@ def snapshot(root):
     return files, digest.hexdigest()
 
 
+def sandbox_asset(assets):
+    # Owner-provisioned pair, outside the candidate. Check the bytes we inject.
+    data = (assets / 'raos-sandbox').read_bytes()
+    if not data or (assets / 'raos-sandbox.sha256').read_bytes() != (
+            hashlib.sha256(data).hexdigest() + '\n').encode():
+        raise ValueError('unexpected sandbox helper')
+    return data
+
+
 def image(tmp, assets, rust, files, pilot):
     tree = tmp / 'overlay'
     tree.mkdir()
@@ -64,6 +73,9 @@ def image(tmp, assets, rust, files, pilot):
             shutil.copyfile(source, path)
         path.chmod(0o755 if executable else 0o644)
 
+    sandbox = sandbox_asset(assets)
+    put('guard/launch', sandbox, True)
+    put('guard/helper', sandbox, True)
     for name, data in files.items():
         put('source/' + name, data)
     for name in ('rustc', 'cargo', 'rustdoc'):
@@ -80,7 +92,7 @@ def image(tmp, assets, rust, files, pilot):
     put('usr/bin/drop', '/usr/bin/setpriv', True)
     put('usr/bin/cc', HERE / 'cc', True)
     put('init', HERE / 'init', True)
-    put('exercise.py', HERE / 'exercise.py')
+    put('driver/exercise.py', HERE / 'exercise.py')
     if pilot:
         put('pilot', b'')
     boot = tmp / 'boot.cpio'

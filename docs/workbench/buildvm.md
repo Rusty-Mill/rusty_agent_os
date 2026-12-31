@@ -4,9 +4,14 @@ From the **trusted checkout**, as a non-root owner, supply a clean, stationary W
 
 ```sh
 # Set PATH to the trusted private QEMU wrapper and RUSTUP_HOME to private rustup.
-# BUILDVM_ASSETS contains the verified kernel and base.cpio; BUILDVM_SCRATCH is mode 0700.
+# BUILDVM_ASSETS is owner-controlled and contains the verified kernel and base.cpio.
+# BUILDVM_SCRATCH is mode 0700. Prepare the pinned dependency archive first.
 set -eo pipefail
 export BUILDVM_ASSETS BUILDVM_SCRATCH
+# One-time setup per helper release. Use a fresh output directory.
+bash tools/buildvm/sandbox/build.sh "$SANDBOX_ARCHIVE" "$BUILDVM_SCRATCH/guard-build"
+install -m 700 "$BUILDVM_SCRATCH/guard-build/bin/raos-sandbox" "$BUILDVM_ASSETS/raos-sandbox"
+sha256sum < "$BUILDVM_ASSETS/raos-sandbox" | cut -d' ' -f1 > "$BUILDVM_ASSETS/raos-sandbox.sha256"
 BUILDVM_FIXTURE=$(mktemp -d "${BUILDVM_SCRATCH:?}/fixture.XXXXXXXX")
 export BUILDVM_FIXTURE
 git archive 9607b898a793e503fb88a6959e8e362cf8aace77:workbench | tar xf - -C "$BUILDVM_FIXTURE"
@@ -14,7 +19,11 @@ python3 -I tools/buildvm/test_buildvm.py  # opt-in trusted pilot; skips without 
 python3 -I tools/buildvm/run.py "$BUILDVM_ASSETS" "$BUILDVM_SCRATCH" "$candidate"
 ```
 
-The second command copies files, not host build results. In a fresh VM it runs `cargo build --locked --offline` then `cargo test --locked --offline -- --test-threads=1`. No registry cache or incremental builds. Tests run serially, including Workbench worker tests that call rustc directly. The host never invokes Cargo, rustc, package scripts or a guest binary.
+Prepare the [offline dependencies](../../tools/buildvm/sandbox/README.md) once. The only host build here is the trusted supervisor, never the candidate. Keep its binary and checksum in the owner's trusted assets directory, not in the input tree. The checksum detects accidental changes, not replacement of both files. A missing or mismatched helper stops packaging. The same assets are required by the controlled patch workflow.
+
+The runner copies source files, not host build results. In a fresh VM it runs `cargo build --locked --offline` then `cargo test --locked --offline -- --test-threads=1`. No registry cache or incremental builds. Tests run serially, including Workbench worker tests that call rustc directly.
+
+After dropping privileges, the guest runs both phases under separate Rusty Sandbox jobs. The compiler phase uses `NoEndpoints` (anonymous socket pairs for linker startup); the test phase uses `NoInternet` because the real daemon tests need guest-local Unix sockets. Neither gets a NIC. Both require signal-scoping support, check seccomp and verify that the executor's private state cannot be listed. The guest exposes toolchain and runtime files and `/proc` for reading. Writes are confined to disposable build storage and `/dev/null`. Each phase has a 390-second wall deadline, 240 CPU seconds per process, 4 GiB address space per process, 256 MiB per file, 512 descriptors, 128 processes per UID and bounded 64 KiB captures per stream. Reaching either output cap fails the phase. The restricted Workbench worker and outer QEMU limits are unchanged. There is no unsandboxed retry.
 
 For the repeatable demonstration use `"$BUILDVM_FIXTURE" --pilot` instead of `"$candidate"`. The test uses the same exported fixture, not the evolving checkout. This requires the exact 9607b89 package file digest. The guest builds the unchanged CLI, checks that `--version` fails with usage, inserts the fixed [version proposal](version.md) into its working copy, rebuilds and checks exact stdout `raosd 0.1.0-dev` plus newline. `-V` and an extra argument must still fail. A deliberate `compile_error!` must produce the expected rustc failure. The Rust test suite then runs on the proposal. No grant, daemon, acceptance or deployment is involved.
 
