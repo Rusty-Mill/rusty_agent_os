@@ -171,20 +171,31 @@ pub(in crate::workspace) fn equal(a: impl Read, b: impl Read) -> io::Result<bool
     Ok(decode(a, &mut objects)?.1 == decode(b, &mut objects)?.1)
 }
 
-pub(in crate::workspace) fn input(
+pub(in crate::workspace) fn inputs(
     input: impl Read,
     edit: crate::execution::Edit,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Vec<Vec<u8>>> {
     let mut objects = Objects::new();
     let (tree, _) = decode(input, &mut objects)?;
-    let entry = tree.get(edit.target()).ok_or_else(corrupt)?;
-    objects
-        .into_iter()
-        .find_map(|((mode, value), id)| match value {
-            Content::File(bytes) if id == entry.object && mode == 0o600 => Some(bytes),
-            _ => None,
+    let changes = edit.changes();
+    if changes.is_empty() {
+        return Err(corrupt());
+    }
+    changes
+        .iter()
+        .map(|change| {
+            let entry = tree.get(change.target()).ok_or_else(corrupt)?;
+            objects
+                .iter()
+                .find_map(|((mode, value), id)| match value {
+                    Content::File(bytes) if *id == entry.object && *mode == 0o600 => {
+                        Some(bytes.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(corrupt)
         })
-        .ok_or_else(corrupt)
+        .collect()
 }
 
 // A matching path alone does not establish that the authorized edit was made.
@@ -202,21 +213,31 @@ pub(in crate::workspace) fn checked_edit(
         Ok(bytes)
     }
     let before = bounded(a, 1 << 20)?;
-    let after = bounded(b, before.len() as u64 + edit.replacement().len() as u64)?;
+    let changes = edit.changes();
+    let extra: usize = changes.iter().map(|c| c.replacement().len()).sum();
+    let after = bounded(b, (before.len() + extra) as u64)?;
     let diff = compare(before.as_slice(), after.as_slice())?;
-    if diff != format!("M {}\nok\n", edit.target()) {
+    let mut paths = String::new();
+    for change in &changes {
+        writeln!(paths, "M {}", change.target()).unwrap();
+    }
+    paths.push_str("ok\n");
+    if diff != paths {
         return Err(corrupt());
     }
-    let bytes = input(before.as_slice(), edit)?;
-    let span = edit.span(&bytes).ok_or_else(corrupt)?;
-    let expected = [
-        &bytes[..span.start],
-        &edit.replacement(),
-        &bytes[span.end..],
-    ]
-    .concat();
-    if input(after.as_slice(), edit)? != expected {
-        return Err(corrupt());
+    let originals = inputs(before.as_slice(), edit)?;
+    let outputs = inputs(after.as_slice(), edit)?;
+    for ((change, bytes), output) in changes.iter().zip(originals).zip(outputs) {
+        let span = change.span(&bytes).ok_or_else(corrupt)?;
+        let expected = [
+            &bytes[..span.start],
+            &change.replacement(),
+            &bytes[span.end..],
+        ]
+        .concat();
+        if output != expected {
+            return Err(corrupt());
+        }
     }
     Ok(diff)
 }

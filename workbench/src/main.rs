@@ -86,11 +86,14 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
             }
             other => other?,
         };
-        let Ok(request) = frame(&mut stream, budget, 192) else {
+        let Ok(request) = frame(&mut stream, budget, 240) else {
             continue;
         };
         // Keep the original frame bound except for multi-ID commands.
         let body = request.get(owner.0.len()..).unwrap_or_default();
+        if request.len() >= 192 && !body.starts_with(b"run ") {
+            continue;
+        }
         if request.len() >= 128
             && !matches!(
                 body.split(|b| *b == b' ').next(),
@@ -152,8 +155,8 @@ fn run() -> io::Result<()> {
              raosd create|inspect|history|evidence PRIVATE_DIR ID or raosd branch PRIVATE_DIR ID REV or \
              raosd events PRIVATE_DIR ID AFTER or raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
              raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV or \
-             raosd grant|grant-usage|grant-comment PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
-             raosd run PRIVATE_DIR ID HEAD WALL_MS [TEXT] or raosd status-run|cancel|result|preview PRIVATE_DIR RUNID or \
+             raosd grant|grant-usage|grant-comment|grant-pair PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
+             raosd run PRIVATE_DIR ID HEAD WALL_MS [MAIN_TEXT [CONFIG_TEXT]] or raosd status-run|cancel|result|preview PRIVATE_DIR RUNID or \
              raosd accept|reject PRIVATE_DIR RUNID TARGET_REV OUTPUT_REV",
         )
     };
@@ -168,14 +171,16 @@ fn run() -> io::Result<()> {
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
             | "diff" | "branch" | "evidence" | "restore" | "promote" | "events" | "grant"
             | "revoke" | "scope" | "run" | "status-run" | "result" | "preview" | "cancel"
-            | "accept" | "reject" | "grant-usage" | "grant-comment"),
+            | "accept" | "reject" | "grant-usage" | "grant-comment" | "grant-pair"),
         ) => {
             let mut command = cmd.to_owned();
             for (index, arg) in args.enumerate() {
                 let arg = arg.to_str().ok_or_else(usage)?;
                 if matches!(cmd, "status" | "stop")
-                    || (arg.contains(' ') && !(cmd == "run" && index == 3))
-                    || (cmd == "run" && index > 3)
+                    || (arg.contains(' ') && !(cmd == "run" && index >= 3))
+                    || (cmd == "run"
+                        && index >= 3
+                        && (index > 4 || execution::Comment::parse(arg).is_none()))
                 {
                     return Err(usage());
                 }
@@ -206,7 +211,7 @@ fn run() -> io::Result<()> {
                     "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
                     | "evidence" | "restore" | "promote" | "events" | "grant" | "revoke" | "scope"
                     | "run" | "status-run" | "result" | "preview" | "cancel" | "accept" | "reject"
-                    | "grant-usage" | "grant-comment",
+                    | "grant-usage" | "grant-comment" | "grant-pair",
                     response,
                 ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);

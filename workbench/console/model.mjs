@@ -62,6 +62,18 @@ export function visibleTimeline(data, run) {
   return data.events.filter(e => !run || (e.run ?? e.job_id ?? e.review_run) === run).reverse();
 }
 
+export function pairReview({pair}) {
+  if (!pair) return null;
+  return {
+    lines: [
+      ['src/config.rs · above pub fn validate_root · untrusted agent text', pair.config],
+      ['src/main.rs · above fn main · untrusted agent text', pair.main],
+    ],
+    accept: 'Accept and promote both files',
+    reject: 'Reject both files',
+  };
+}
+
 export function usageProof(preview) {
   const proof = preview.independent;
   if (!proof || preview.added !== undefined || preview.rejected || preview.parent_head !== preview.target ||

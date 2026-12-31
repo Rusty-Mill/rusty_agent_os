@@ -30,7 +30,7 @@ fn start(run: &str) -> Start<'_> {
         cancel: "cancel-a",
         until_ms: 1000,
         tool: "check",
-        comment: None,
+        comments: vec![],
         revision: REV,
         wall_ms: 200,
     }

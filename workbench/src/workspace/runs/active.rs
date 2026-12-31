@@ -61,8 +61,8 @@ impl Plan {
         }
         None
     }
-    fn supervise(&self, events: &Journal, input: &[u8], wall: Duration) -> Outcome {
-        execution::execute(self.edit, self.edit.target(), input, wall, |phase| {
+    fn supervise(&self, events: &Journal, input: &[Vec<u8>], wall: Duration) -> Outcome {
+        execution::execute(self.edit, input, wall, |phase| {
             if events.ready().is_err() || !capacity() {
                 return Some(Stop::ControlLost);
             }
@@ -166,7 +166,7 @@ impl Active {
         if base != state.head {
             return Err(corrupt());
         }
-        let input = history::diff::input(body, edit)?;
+        let input = history::diff::inputs(body, edit)?;
         let plan = Arc::new(Plan {
             edit,
             id: id.into(),
@@ -258,7 +258,7 @@ pub(super) fn start(
         subject: &g.subject,
         grant: &g.id,
         tool: edit.tool(),
-        comment: edit.comment(),
+        comments: edit.comments(),
         revision: &state.head,
         wall_ms: ms,
         cancel: &cancel,

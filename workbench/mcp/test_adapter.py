@@ -33,6 +33,11 @@ profile = root / 'profile'
 tool = profile.read_text() if profile.exists() else 'edit-note'
 if op == 'scope' and not args:
     print('scope', ws, head, tool)
+elif op == 'run' and tool == 'edit-comment' and args == [ws, head, '5000', 'Handles command line requests.']:
+    print('run', rid)
+elif op == 'run' and tool == 'edit-pair' and args == [ws, head, '5000',
+        'Handles command line requests.', 'Checks the workspace root.']:
+    print('run', rid)
 elif op == 'run' and args == [ws, head, '5000']:
     index = int(counter.read_text()) if counter.exists() else 0
     print('run', [rid, pending, active][index])
@@ -48,7 +53,9 @@ elif op == 'status-run' and args in ([pending], [active]):
     print('status', args[0], 'cancelled' if stopped else 'running')
 elif op == 'result' and args == [rid]:
     print('result', rid, ws, checkpoint, child, output)
-    print('M src/main.rs' if tool == 'edit-usage' else 'M note')
+    if tool == 'edit-pair':
+        print('M src/config.rs')
+    print('M note' if tool == 'edit-note' else 'M src/main.rs')
 elif op == 'cancel' and args == [pending]:
     (root / 'cancelled').touch()
     print('status', pending, 'stopping')
@@ -151,6 +158,21 @@ class Adapter(unittest.TestCase):
                     self.assertFalse(tools)
                     self.assertTrue(scope['result']['isError'])
         self.assertEqual((self.root / 'calls').read_text().splitlines(), ['scope'] * 8)
+
+    def test_comment_sdk(self):
+        (self.root / 'profile').write_text('edit-comment')
+        ids = asyncio.run(smoke.exercise(self.binary, self.root, self.key, profile='edit-comment'))
+        self.assertEqual(ids, tuple(c * 32 for c in 'cadef'))
+        calls = (self.root / 'calls').read_text().splitlines()
+        self.assertFalse(any('Checks the workspace root.' in line for line in calls))
+
+    def test_pair_sdk(self):
+        (self.root / 'profile').write_text('edit-pair')
+        ids = asyncio.run(smoke.exercise(self.binary, self.root, self.key, profile='edit-pair'))
+        self.assertEqual(ids, tuple(c * 32 for c in 'cadef'))
+        calls = (self.root / 'calls').read_text().splitlines()
+        # Only the foreign workspace, stale head and valid run may reach the CLI.
+        self.assertEqual(sum(line.startswith('run ') for line in calls), 3)
 
     def test_usage_sdk(self):
         (self.root / 'profile').write_text('edit-usage')

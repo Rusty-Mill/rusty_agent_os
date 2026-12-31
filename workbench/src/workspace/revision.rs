@@ -286,7 +286,9 @@ impl Store {
     ) -> io::Result<String> {
         if child == parent.id
             || self.workspaces.join(child).symlink_metadata().is_err()
-            || self.events.rejected_output(child, rev)?
+            || self
+                .events
+                .blocks_promotion(child, rev, review.as_ref().map(|r| r.run))?
         {
             return Ok("forbidden\n".into());
         }

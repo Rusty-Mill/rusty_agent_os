@@ -97,8 +97,15 @@ def inventory(rows):
     return {'workspaces': result}
 
 
+def added_comment(row):
+    match = re.fullmatch(r'\+// Workbench: ([A-Z][A-Za-z]*( [A-Za-z]+)+\.)', row)
+    if not match or len(match[1]) > 48:
+        raise Unavailable()
+    return row[1:]
+
+
 def run_preview(rows, run):
-    if len(rows) < 2 or rows[1] not in ('M note', 'M src/main.rs'):
+    if len(rows) < 2 or rows[1] not in ('M note', 'M src/main.rs', 'M src/config.rs'):
         raise Unavailable()
     names = ('parent', 'checkpoint', 'child', 'output', 'target', 'source_head',
              'parent_head', 'child_head')
@@ -107,11 +114,14 @@ def run_preview(rows, run):
         raise Unavailable()
     result = dict(zip(names, match.groups()), run=run, changes=rows[1:2])
     tail = rows[2:]
-    if rows[1] == 'M src/main.rs' and tail and tail[0].startswith('+// Workbench: '):
-        text = tail[0].removeprefix('+// Workbench: ')
-        if len(text) > 48 or not re.fullmatch(r'[A-Z][A-Za-z]*( [A-Za-z]+)+\.', text):
+    if rows[1] == 'M src/config.rs':
+        if len(tail) < 3 or tail[0] != 'M src/main.rs':
             raise Unavailable()
-        result['added'] = tail[0][1:]
+        result['changes'] = rows[1:3]
+        result['pair'] = dict(config=added_comment(tail[1]), main=added_comment(tail[2]))
+        tail = tail[3:]
+    elif rows[1] == 'M src/main.rs' and tail and tail[0].startswith('+// Workbench: '):
+        result['added'] = added_comment(tail[0])
         tail = tail[1:]
     if tail == ['review rejected']:
         result['rejected'] = True

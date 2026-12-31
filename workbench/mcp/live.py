@@ -23,7 +23,7 @@ class Live(test_service.Service):
             f.write(agent)
         return key
 
-    def check_console(self, run, parent, head, checkpoint, child, output, tool, change):
+    def check_console(self, run, parent, head, checkpoint, child, output, tool, *changes):
         rows = serve.service(self.socket, self.key, f'events {parent} 0')
         page = serve.timeline(rows, parent, 0)
         events = [row for row in page['events'] if row.get('run') == run]
@@ -36,9 +36,15 @@ class Live(test_service.Service):
         preview = serve.run_preview(rows, run)
         self.assertEqual((preview['parent'], preview['target'], preview['checkpoint'],
                           preview['child'], preview['output'], preview['changes']),
-                         (parent, head, checkpoint, child, output, [change]))
+                         (parent, head, checkpoint, child, output, list(changes)))
 
     def test_comment(self):
+        self.review_comments('edit-comment', 'grant-comment')
+
+    def test_pair(self):
+        self.review_comments('edit-pair', 'grant-pair')
+
+    def review_comments(self, profile, grant):
         import http.client
         import json
         import secrets
@@ -51,10 +57,21 @@ class Live(test_service.Service):
         source = shutil.copytree(package, approved / 'wb', symlinks=True,
                                  ignore=shutil.ignore_patterns('target', '__pycache__'))
         source.chmod(0o700)
-        original = (source / 'src/main.rs').read_bytes()
+        additions = {'main': '// Workbench: Handles command line requests.'}
+        anchors = {'main': b'fn main()', 'config': b'pub fn validate_root('}
+        if profile == 'edit-pair':
+            additions['config'] = '// Workbench: Checks the workspace root.'
+        changes = [f'M src/{name}.rs' for name in sorted(additions)]
+        originals, expected = {}, {}
+        for name, line in additions.items():
+            path = f'src/{name}.rs'
+            originals[path] = (source / path).read_bytes()
+            anchor = anchors[name]
+            self.assertEqual(originals[path].count(anchor), 1)
+            expected[path] = originals[path].replace(anchor, line.encode() + b'\n' + anchor)
         self.start()
         _, wid, head, _ = self.ok('create', 'wb').split()
-        key = self.agent_file(self.ok('grant-comment', wid, '60').encode())
+        key = self.agent_file(self.ok(grant, wid, '60').encode())
         code = secrets.token_hex(32)
         with serve.Console(self.root, self.key, code) as gateway:
             thread = threading.Thread(target=gateway.serve_forever, args=(.02,))
@@ -73,21 +90,31 @@ class Live(test_service.Service):
 
             try:
                 for decision in ['reject', 'accept']:
-                    ids = asyncio.run(smoke.exercise(self.binary, self.root, key, profile='edit-comment'))
+                    ids = asyncio.run(smoke.exercise(self.binary, self.root, key, profile=profile))
                     run, parent, checkpoint, child, output = ids
                     preview = request('GET', 'preview')
                     self.assertNotIn('independent', preview)
-                    self.assertEqual(preview['added'], '// Workbench: Handles command line requests.')
-                    self.check_console(run, parent, head, checkpoint, child, output,
-                                       'edit-comment', 'M src/main.rs')
+                    self.assertEqual(parent, wid)
+                    self.assertEqual(preview['changes'], changes)
+                    if profile == 'edit-pair':
+                        self.assertEqual(preview['pair'], additions)
+                        self.assertNotIn('added', preview)
+                    else:
+                        self.assertEqual(preview['added'], additions['main'])
+                        self.assertNotIn('pair', preview)
+                    self.check_console(run, parent, head, checkpoint, child, output, profile, *changes)
+                    trees = self.root / 'workspaces'
+                    for path in originals:
+                        self.assertEqual((trees / child / 'tree' / path).read_bytes(), expected[path])
+                        self.assertEqual((trees / wid / 'tree' / path).read_bytes(), originals[path])
                     result = request('POST', f'{decision}/{head}/{output}')
                     self.assertEqual(result['state'], decision + 'ed')
                     if decision == 'reject':
-                        self.assertTrue(request('GET', 'preview')['rejected'])
-                    expected = original if decision == 'reject' else original.replace(
-                        b'fn main()', preview['added'].encode() + b'\nfn main()')
-                    self.assertEqual((self.root / 'workspaces' / wid / 'tree/src/main.rs').read_bytes(), expected)
-                    self.assertEqual((source / 'src/main.rs').read_bytes(), original)
+                        self.assertEqual(request('GET', 'preview'), dict(preview, rejected=True))
+                    after = originals if decision == 'reject' else expected
+                    for path in originals:
+                        self.assertEqual((trees / wid / 'tree' / path).read_bytes(), after[path])
+                        self.assertEqual((source / path).read_bytes(), originals[path])
             finally:
                 gateway.shutdown()
                 thread.join()
@@ -179,4 +206,4 @@ class Live(test_service.Service):
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage', 'Live.test_comment'], verbosity=2)
+    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage', 'Live.test_comment', 'Live.test_pair'], verbosity=2)

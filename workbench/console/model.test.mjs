@@ -12,6 +12,21 @@ const load = async () => {
 const wid = 'a'.repeat(32), run = 'b'.repeat(32), other = 'c'.repeat(32);
 const event = (seq, fields = {}) => ({workspace: wid, seq: String(seq), ...fields});
 
+test('pair review labels each untrusted addition and decides both together', async () => {
+  const {pairReview, usageProof} = await load();
+  const pair = {config: '// Workbench: Checks the root.', main: '// Workbench: Handles requests.'};
+  const preview = {changes: ['M src/config.rs', 'M src/main.rs'], pair, independent: {}};
+  assert.equal(usageProof(preview), null);
+  const review = pairReview(preview);
+  assert.deepEqual(review.lines, [
+    ['src/config.rs · above pub fn validate_root · untrusted agent text', pair.config],
+    ['src/main.rs · above fn main · untrusted agent text', pair.main],
+  ]);
+  assert.match(review.accept, /Accept.*both files/);
+  assert.match(review.reject, /Reject.*both files/);
+  assert.equal(pairReview({changes: ['M src/main.rs']}), null);
+});
+
 test('external usage proof is separate from events and only for a current preview', async () => {
   const {usageProof} = await load();
   const preview = {parent_head: wid, target: wid, source_head: other, child_head: other,

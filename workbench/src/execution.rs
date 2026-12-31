@@ -30,7 +30,7 @@ pub(crate) enum Outcome {
     Stopped(Stop),
     Failed,
     Unknown,
-    Edited(Vec<u8>),
+    Edited(Vec<Vec<u8>>),
 }
 
 mod profile;
@@ -54,6 +54,9 @@ impl Comment {
         bytes[..text.len()].copy_from_slice(text.as_bytes());
         Some(Self(bytes))
     }
+    pub fn line(&self) -> String {
+        format!("// Workbench: {}\n", self.text())
+    }
     pub fn text(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap().trim_end_matches('\0')
     }
@@ -64,6 +67,7 @@ pub(crate) enum Edit {
     Note,
     Usage,
     Comment(Option<Comment>),
+    Pair(Option<(Comment, Comment)>),
 }
 impl Edit {
     pub fn tool(self) -> &'static str {
@@ -71,40 +75,73 @@ impl Edit {
             Self::Note => "edit-note",
             Self::Usage => "edit-usage",
             Self::Comment(_) => "edit-comment",
+            Self::Pair(_) => "edit-pair",
         }
     }
     pub fn parse(tool: &str) -> Option<Self> {
-        [Self::Note, Self::Usage, Self::Comment(None)]
-            .into_iter()
-            .find(|edit| edit.tool() == tool)
+        [
+            Self::Note,
+            Self::Usage,
+            Self::Comment(None),
+            Self::Pair(None),
+        ]
+        .into_iter()
+        .find(|edit| edit.tool() == tool)
     }
     pub fn bind(self, text: Option<&str>) -> Option<Self> {
         match (self, text) {
             (Self::Comment(None), Some(value)) => Some(Self::Comment(Some(Comment::parse(value)?))),
+            (Self::Pair(None), Some(value)) => {
+                // A period is legal only at the end of a sentence.
+                let (main, rest) = value.split_at_checked(value.find('.')? + 1)?;
+                Some(Self::Pair(Some((
+                    Comment::parse(main)?,
+                    Comment::parse(rest.strip_prefix(' ')?)?,
+                ))))
+            }
             (Self::Note | Self::Usage, None) => Some(self),
             _ => None,
         }
     }
-    pub fn comment(self) -> Option<Comment> {
+    pub fn comments(self) -> Vec<Comment> {
         match self {
-            Self::Comment(value) => value,
-            _ => None,
+            Self::Comment(Some(main)) => vec![main],
+            Self::Pair(Some((main, config))) => vec![main, config],
+            _ => vec![],
         }
     }
+    // The request is main first. All file operations use sorted path order.
+    pub fn changes(self) -> Vec<Change> {
+        match self {
+            Self::Note => vec![Change::Note],
+            Self::Usage => vec![Change::Usage],
+            Self::Comment(Some(main)) => vec![Change::Main(main)],
+            Self::Pair(Some((main, config))) => vec![Change::Config(config), Change::Main(main)],
+            _ => vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    Note,
+    Usage,
+    Main(Comment),
+    Config(Comment),
+}
+impl Change {
     pub fn target(self) -> &'static str {
         match self {
             Self::Note => "note",
-            Self::Usage | Self::Comment(_) => "src/main.rs",
+            Self::Usage | Self::Main(_) => "src/main.rs",
+            Self::Config(_) => "src/config.rs",
         }
     }
     pub fn replacement(self) -> Vec<u8> {
         match self {
             Self::Note => SUFFIX.to_vec(),
             Self::Usage => USAGE.to_vec(),
-            Self::Comment(Some(comment)) => {
-                format!("// Workbench: {}\n", comment.text()).into_bytes()
-            }
-            Self::Comment(None) => Vec::new(),
+            Self::Main(comment) | Self::Config(comment) => comment.line().into_bytes(),
         }
     }
     // Source stays in the supervisor. Only the bounded replacement span needs
@@ -114,18 +151,23 @@ impl Edit {
             Self::Note => {
                 (input.len() <= MAX_BYTES - SUFFIX.len()).then_some(input.len()..input.len())
             }
-            Self::Comment(None) => None,
-            Self::Comment(Some(_)) => {
-                // A literal match alone could be inside a raw string, macro or block comment.
-                // Pin the entire trusted source, never parse or compile supplied Rust.
-                let source = include_str!("main.rs");
+            Self::Main(_) | Self::Config(_) => {
+                // A literal anchor alone might be inside a raw string, macro or block comment.
+                let (source, anchor) = if matches!(self, Self::Main(_)) {
+                    (include_str!("main.rs"), "\nfn main() -> ExitCode {\n")
+                } else {
+                    (
+                        include_str!("config.rs"),
+                        "\npub fn validate_root(root: &Path) -> io::Result<()> {\n",
+                    )
+                };
                 if input != source.as_bytes()
                     || source.contains("// Workbench:")
-                    || source.matches("fn main()").count() != 1
+                    || source.matches(anchor).count() != 1
                 {
                     return None;
                 }
-                let start = source.find("\nfn main() -> ExitCode {\n")? + 1;
+                let start = source.find(anchor)? + 1;
                 Some(start..start)
             }
             Self::Usage => {
@@ -256,13 +298,12 @@ fn nonblocking(child: &Worker) -> io::Result<()> {
     Ok(())
 }
 
-/// Execute a previously authorized plan on one copied value. The
+/// Execute a previously authorized plan on copied values. The
 /// caller owns admission, protected host headroom, live checks and publication;
 /// `Edited` alone is not run success. See docs/workbench/execution.md.
 pub(crate) fn execute(
     edit: Edit,
-    target: &str,
-    input: &[u8],
+    inputs: &[Vec<u8>],
     wall: Duration,
     check: impl FnMut(Phase) -> Option<Stop>,
 ) -> Outcome {
@@ -272,7 +313,7 @@ pub(crate) fn execute(
     let Some(install) = exe.parent() else {
         return Outcome::Unavailable;
     };
-    execute_edit(install, edit, target, input, wall, check)
+    execute_edit(install, edit, inputs, wall, check)
 }
 
 #[cfg(test)]
@@ -287,24 +328,35 @@ fn execute_in(
     let Some(edit) = Edit::parse(tool) else {
         return Outcome::Denied;
     };
-    execute_edit(install, edit, target, input, wall, check)
+    if !matches!(edit.changes().as_slice(), [change] if change.target() == target) {
+        return Outcome::Denied;
+    }
+    execute_edit(install, edit, &[input.to_vec()], wall, check)
 }
 
 fn execute_edit(
     install: &Path,
     edit: Edit,
-    target: &str,
-    input: &[u8],
+    inputs: &[Vec<u8>],
     wall: Duration,
     mut check: impl FnMut(Phase) -> Option<Stop>,
 ) -> Outcome {
-    let Some(span) = edit.span(input) else {
-        return Outcome::Denied;
-    };
-    if target != edit.target()
+    let changes = edit.changes();
+    if inputs.is_empty()
+        || changes.len() != inputs.len()
         || !(Duration::from_millis(1)..=Duration::from_secs(5)).contains(&wall)
     {
         return Outcome::Denied;
+    }
+    let mut spans = Vec::new();
+    let mut replacement = Vec::new();
+    for (change, input) in changes.iter().zip(inputs) {
+        let Some(span) = change.span(input) else {
+            return Outcome::Denied;
+        };
+        let start = replacement.len();
+        replacement.extend(change.replacement());
+        spans.push((span, start..replacement.len()));
     }
     if !cfg!(all(
         target_os = "linux",
@@ -323,25 +375,30 @@ fn execute_edit(
         _ => return Outcome::Unavailable,
     };
     let (prefix, dispatch) = match edit {
-        Edit::Note => (input, b'G'),
+        Edit::Note => (inputs[0].as_slice(), b'G'),
         Edit::Usage => (&[][..], b'U'),
-        Edit::Comment(_) => (&[][..], b'C'),
+        Edit::Comment(_) | Edit::Pair(_) => (&[][..], b'C'),
     };
+    // One projection and one exact readback check, even for two spans.
     let result = supervise(
         install,
         prefix,
-        &edit.replacement(),
+        &replacement,
         dispatch,
         wall,
         &mut check,
+        |bytes| {
+            inputs
+                .iter()
+                .zip(spans)
+                .map(|(input, (span, range))| {
+                    [&input[..span.start], &bytes[range], &input[span.end..]].concat()
+                })
+                .collect()
+        },
     );
     *slot = result == Outcome::Unknown;
-    match (edit, result) {
-        (Edit::Usage | Edit::Comment(_), Outcome::Edited(bytes)) => {
-            Outcome::Edited([&input[..span.start], &bytes, &input[span.end..]].concat())
-        }
-        (_, result) => result,
-    }
+    result
 }
 
 fn supervise(
@@ -351,6 +408,7 @@ fn supervise(
     dispatch: u8,
     wall: Duration,
     check: &mut impl FnMut(Phase) -> Option<Stop>,
+    assemble: impl FnOnce(&[u8]) -> Vec<Vec<u8>>,
 ) -> Outcome {
     let deadline = Instant::now() + wall;
     let mut stop = |phase| {
@@ -422,5 +480,5 @@ fn supervise(
     if let Some(cause) = stop(phase) {
         return Outcome::Stopped(cause);
     }
-    Outcome::Edited(result)
+    Outcome::Edited(assemble(&result[input.len()..]))
 }

@@ -39,7 +39,7 @@ hex digits. Responses are CLI text, not shell commands.
 | Tool | Arguments | Effect |
 | --- | --- | --- |
 | `scope` | `{}` | `scope WORKSPACE HEAD PROFILE` |
-| `run` | `workspace`, `head`, integer `wall_ms` (1–5000), `text` only for `edit-comment` | Start the granted profile; returns `run RUNID` |
+| `run` | `workspace`, `head`, integer `wall_ms` (1–5000), `text` only for `edit-comment`, `main_text` and `config_text` only for `edit-pair` | Start the granted profile; returns `run RUNID` |
 | `status-run` | `run_id` | Poll `status RUNID STATE ...` |
 | `cancel` | `run_id` | Request cancellation; poll status to confirm the outcome |
 | `result` | `run_id` | Bounded evidence, revision IDs and diff for that run |
@@ -57,7 +57,12 @@ Only this profile advertises and requires `text` on `run`: one explanatory
 sentence of at most 48 ASCII bytes, capitalized, letters only, two or more
 words with single spaces and a final period. Example: `Handles command line requests.`
 See [comment policy and owner review](../../docs/workbench/comment.md).
-The live SDK test exercises both decisions through the loopback console API.
+
+`raosd grant-pair PRIVATE_DIR ID TTL_SECONDS` grants `edit-pair` only. Both
+`main_text` and `config_text` are required and independently follow the same
+sentence rule. The adapter passes main first, then config, regardless of JSON
+key order. The saved result lists `M src/config.rs` then `M src/main.rs`.
+The owner reviews the two additions together, not as separate edits.
 
 Requests are serialized, not jobs. Use `cancel` explicitly; closing stdio or
 cancelling an MCP request is not job cancellation. The adapter checks live
@@ -99,6 +104,11 @@ events, histories and the resulting files. A successful `result` contains
 `result RUNID PARENT INPUT_CHECKPOINT CHILD OUTPUT_CHECKPOINT` followed by
 `M note`. The admission head is linked by the snapshot event, not returned
 as the input checkpoint. Neither the parent nor the source is edited.
+
+Run `python -B workbench/mcp/live.py Live.test_pair` for the two-file case.
+The SDK test compares the CLI result, checks the preview through loopback HTTP,
+rejects one saved pair and accepts another, checking both files in the child,
+parent and unchanged source. `Live.test_comment` covers the single-file grant.
 
 Run `python -B workbench/mcp/live.py Live.test_usage` from a clean checkout
 for just the `edit-usage` case. It imports a disposable copy of `workbench/`
