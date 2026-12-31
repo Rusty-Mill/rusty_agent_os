@@ -6,9 +6,13 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+mod history;
+
 const LIMIT: usize = 512;
 const STAGE: &str = ".import";
-pub const RESPONSE_LIMIT: usize = 128 * LIMIT + 16;
+pub const RESPONSE_LIMIT: usize = 160 * LIMIT + 16;
+// Two 1 MiB path budgets, triple expansion for %HH, plus record delimiters.
+pub const DIFF_LIMIT: usize = 7 << 20;
 
 fn valid_source(name: &str) -> bool {
     (1..=32).contains(&name.len())
@@ -33,7 +37,14 @@ fn fresh_id() -> io::Result<String> {
 pub fn valid_command(command: &str) -> bool {
     match command.split_once(' ') {
         Some(("create", name)) => valid_source(name),
-        Some(("inspect", id)) => valid_id(id),
+        Some(("inspect" | "history", id)) => valid_id(id),
+        Some(("diff", args)) => {
+            let mut ids = args.split(' ');
+            (0..3).all(|_| ids.next().is_some_and(valid_id)) && ids.next().is_none()
+        }
+        Some(("snapshot", args)) => args
+            .split_once(' ')
+            .is_some_and(|(id, head)| valid_id(id) && valid_id(head)),
         None => command == "list",
         _ => false,
     }
@@ -81,16 +92,25 @@ impl Store {
                 }
             }
         }
-        Ok(Self {
+        let store = Self {
             approved,
             workspaces,
-        })
+        };
+        for id in store.ids()? {
+            history::recover(&store.workspaces.join(id))?;
+        }
+        Ok(store)
     }
 
     fn inspect(&self, id: &str) -> io::Result<String> {
+        let (row, _) = self.receipt(id)?;
+        validate_root(&self.workspaces.join(id).join("tree"))?;
+        Ok(row)
+    }
+
+    fn receipt(&self, id: &str) -> io::Result<(String, String)> {
         let dir = self.workspaces.join(id);
         validate_root(&dir)?;
-        validate_root(&dir.join("tree"))?;
         let record = dir.join("receipt");
         let meta = record.symlink_metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.len() > 128 || meta.mode() & 0o777 != 0o600
@@ -107,7 +127,8 @@ impl Store {
             ["workspace", wid, head, name]
                 if *wid == id && valid_id(head) && valid_source(name) =>
             {
-                Ok(row)
+                let head = head.to_string();
+                Ok((row, head))
             }
             _ => Err(corrupt()),
         }
@@ -171,6 +192,15 @@ impl Store {
                     return Ok("forbidden\n".into());
                 }
                 Ok(format!("{}ok\n", self.inspect(id)?))
+            }
+            Some((op @ ("history" | "snapshot" | "diff"), args)) => {
+                let (id, rest) = args.split_once(' ').unwrap_or((args, ""));
+                let dir = self.workspaces.join(id);
+                if dir.symlink_metadata().is_err() {
+                    return Ok("forbidden\n".into());
+                }
+                let (_, head) = self.receipt(id)?;
+                history::request(&dir, id, &head, op, rest)
             }
             None if command == "list" => {
                 let mut result = String::new();

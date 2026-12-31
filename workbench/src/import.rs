@@ -1,9 +1,14 @@
 //! Linux adapter for owner-staged, quiescent trees on a trusted local mount.
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+pub const MAX_DEPTH: usize = 64;
+pub const MAX_ENTRIES: usize = 8192;
+pub const MAX_BYTES: usize = 64 << 20;
 
 fn invalid() -> io::Error {
     io::Error::other("unsafe or changing source")
@@ -68,11 +73,47 @@ fn stamp(meta: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
     )
 }
 
+// Both destinations use exactly the same rooted traversal and change checks.
+pub trait Sink {
+    fn enter(&mut self, name: &OsStr, meta: &Metadata) -> io::Result<()>;
+    fn leave(&mut self) -> io::Result<()>;
+    fn file(&mut self, name: &OsStr, meta: &Metadata, input: &mut dyn Read) -> io::Result<()>;
+}
+
+struct Directory(PathBuf);
+
+impl Sink for Directory {
+    fn enter(&mut self, name: &OsStr, _: &Metadata) -> io::Result<()> {
+        self.0.push(name);
+        private_dir(&self.0)
+    }
+
+    fn leave(&mut self) -> io::Result<()> {
+        File::open(&self.0)?.sync_all()?;
+        self.0.pop();
+        Ok(())
+    }
+
+    fn file(&mut self, name: &OsStr, meta: &Metadata, input: &mut dyn Read) -> io::Result<()> {
+        let mut output = private_file(&self.0.join(name))?;
+        if io::copy(input, &mut output)? != meta.len() {
+            return Err(invalid());
+        }
+        output.sync_all()
+    }
+}
+
 impl Pending<'_> {
-    fn copy(&mut self, source: File, dest: &Path, depth: usize) -> io::Result<()> {
+    fn walk(
+        &mut self,
+        source: File,
+        name: &OsStr,
+        sink: &mut impl Sink,
+        depth: usize,
+    ) -> io::Result<()> {
         let before = source.metadata()?;
-        if depth > 64
-            || self.entries.len() + depth >= 8192
+        if depth > MAX_DEPTH
+            || self.entries.len() + depth >= MAX_ENTRIES
             || mount(&source)? != self.source.mount
             || before.uid() != self.source.uid
             || before.mode() & 0o022 != 0
@@ -81,21 +122,17 @@ impl Pending<'_> {
         }
         let path = handle(&source);
         if before.is_dir() {
-            private_dir(dest)?;
+            sink.enter(name, &before)?;
             for entry in fs::read_dir(&path)? {
                 let name = entry?.file_name();
                 let child = pin(&path.join(&name))?;
-                self.copy(child, &dest.join(name), depth + 1)?;
+                self.walk(child, &name, sink, depth + 1)?;
             }
-            File::open(dest)?.sync_all()?;
+            sink.leave()?;
         } else if depth > 0 && before.is_file() && before.nlink() == 1 {
             self.bytes = self.bytes.checked_sub(before.len()).ok_or_else(invalid)?;
             let mut input = File::open(path)?.take(before.len() + 1);
-            let mut output = private_file(dest)?;
-            if io::copy(&mut input, &mut output)? != before.len() {
-                return Err(invalid());
-            }
-            output.sync_all()?;
+            sink.file(name, &before, &mut input)?;
         } else {
             return Err(invalid());
         }
@@ -157,12 +194,16 @@ impl Source {
     }
 
     pub fn copy(&self, dest: &Path) -> io::Result<Pending<'_>> {
+        self.walk(&mut Directory(dest.to_owned()))
+    }
+
+    pub fn walk(&self, sink: &mut impl Sink) -> io::Result<Pending<'_>> {
         let mut pending = Pending {
             source: self,
             entries: Vec::new(),
-            bytes: 64 << 20,
+            bytes: MAX_BYTES as u64,
         };
-        pending.copy(self.dir.try_clone()?, dest, 0)?;
+        pending.walk(self.dir.try_clone()?, OsStr::new(""), sink, 0)?;
         Ok(pending)
     }
 }

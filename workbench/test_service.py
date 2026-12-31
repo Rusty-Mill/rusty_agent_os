@@ -113,6 +113,152 @@ class Service(unittest.TestCase):
         self.assertEqual(original.read_bytes(), b"original\x00")
         self.ok("stop")
 
+    def test_checkpoint_receipts_survive_restart(self):
+        self.sample()
+        old = self.start()
+        row = self.ok("create", "sample")
+        _, wid, head, _ = row.split()
+        self.assertEqual(self.ok("history", wid), "")
+        receipts = []
+        for seq in (1, 2):
+            receipt = self.ok("snapshot", wid, head)
+            self.assertRegex(receipt, rf"^snapshot {wid} [0-9a-f]{{32}} {head} {seq} [1-9][0-9]*\n$")
+            revision = receipt.split()[2]
+            image = self.root / "workspaces" / wid / "history" / revision
+            self.assertEqual(image.stat().st_mode & 0o777, 0o400)
+            self.assertIn(b"original\x00", image.read_bytes())
+            receipts.append(receipt)
+        self.assertNotEqual(receipts[0].split()[2], receipts[1].split()[2])
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        self.assertEqual(self.ok("history", wid), "".join(receipts))
+        self.assertEqual(self.ok("inspect", wid), row)
+
+    def test_diff_after_restart_uses_only_committed_trees(self):
+        self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        tree = self.root / "workspaces" / wid / "tree"
+        (tree / "remove").write_bytes(b"gone")
+        (tree / "old").write_bytes(b"moves")
+        (tree / "mode").write_bytes(b"executable")
+        (tree / "folder").mkdir(mode=0o700)
+        (tree / "folder/a").write_bytes(b"unchanged")
+        for path in ("remove", "old", "mode", "folder/a"):
+            (tree / path).chmod(0o600)
+        a = self.ok("snapshot", wid, head).split()[2]
+        (tree / "remove").unlink()
+        (tree / "src/data").write_bytes(b"modified\x00")  # same length
+        (tree / "empty").rmdir()
+        (tree / "folder").rename(tree / "moved")
+        (tree / "old").rename(tree / "new name")
+        (tree / "mode").chmod(0o700)
+        (tree / "src/empty").mkdir(mode=0o755)
+        (tree / "src/empty").chmod(0o755)
+        added = tree / os.fsdecode(b"add\n%\xff")
+        added.write_bytes(b"added")
+        added.chmod(0o600)
+        b = self.ok("snapshot", wid, head).split()[2]
+        (tree / "old").write_bytes(b"later")
+        (tree / "src/data").unlink()
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        self.assertEqual(self.ok("diff", wid, a, a), "")
+        changes = self.ok("diff", wid, a, b)
+        self.assertCountEqual(changes.splitlines(), [
+            "A add%0A%25%FF", "A src/empty/", "D empty/", "D remove",
+            "M mode", "M src/data", "R old new%20name", "R folder/ moved/",
+        ])
+        self.assertEqual(self.ok("diff", wid, a, b), changes)
+        self.assertIn("R new%20name old\n", self.ok("diff", wid, b, a))
+
+    def test_diff_large_escaped_output_and_ambiguous_moves(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        tree = self.root / "workspaces" / wid / "tree"
+        for name in ("one", "two"):
+            (tree / name).touch(mode=0o600)
+        a = self.ok("snapshot", wid, head).split()[2]
+        (tree / "one").rename(tree / "three")
+        (tree / "two").unlink()
+        expected = ["D one", "D two", "A three"]
+        for i in range(180):
+            (tree / ("%" * 180 + str(i))).mkdir(mode=0o700)
+            expected.append("A " + "%25" * 180 + str(i) + "/")
+        b = self.ok("snapshot", wid, head).split()[2]
+        self.assertCountEqual(self.ok("diff", wid, a, b).splitlines(), expected)
+
+    def test_history_does_not_require_a_live_tree(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        row = self.ok("snapshot", wid, head)
+        rev = row.split()[2]
+        (self.root / "workspaces" / wid / "tree").rename(self.root / "offline")
+        self.assertEqual(self.ok("history", wid), row)
+        self.assertEqual(self.ok("diff", wid, rev, rev), "")
+        self.assertNotEqual(self.command("snapshot", wid, head).returncode, 0)
+        self.assertEqual(self.ok("history", wid), row)
+
+    def test_checkpoint_scope_and_failure_cleanup(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        _, other, foreign_head, _ = self.ok("create", "sample").split()
+        row = self.ok("snapshot", wid, head)
+        rev = row.split()[2]
+        foreign = self.ok("snapshot", other, foreign_head).split()[2]
+        for command in (f"snapshot {wid} {head}", f"history {wid}", f"diff {wid} {rev} {rev}"):
+            self.assertEqual(self.request(b"x" * 64 + b"\n" + command.encode()), b"unauthenticated\n")
+        for command in (f"snapshot {wid} {foreign_head}", f"diff {wid} {rev} {foreign}",
+                        f"diff {wid} {foreign} {rev}", f"diff {wid} {head} {rev}"):
+            self.assertEqual(self.request(self.key + command.encode()), b"forbidden\n")
+        for command in (f"snapshot {wid}", f"diff {wid} ../ {rev}", f"history {wid} extra"):
+            self.assertEqual(self.request(self.key + command.encode()), b"invalid_request\n")
+        private = self.root / "workspaces" / wid
+        history = private / "history"
+        bad = private / "tree/bad"
+        bad.symlink_to(history / rev)
+        self.assertIn(b"enforcement_unavailable", self.command("snapshot", wid, head).stderr)
+        self.assertEqual(self.ok("history", wid), row)
+        self.assertEqual(list(history.iterdir()), [history / rev])
+        bad.unlink()
+        history.rename(private / "backup")
+        history.symlink_to(private / "missing")
+        self.assertIn(b"enforcement_unavailable", self.command("history", wid).stderr)
+
+    def test_checkpoint_interrupted_during_write(self):
+        import resource
+        import signal
+
+        self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        receipt = self.ok("snapshot", wid, head)
+        private = self.root / "workspaces" / wid
+        history = private / "history"
+        previous = history / receipt.split()[2]
+        before = previous.read_bytes()
+        (private / "tree/src/data").write_bytes(b"changed" * 8192)
+        # Linux stops this disposable child at a real write boundary. No daemon hook.
+        resource.prlimit(old.pid, resource.RLIMIT_CORE, (0, 0))
+        resource.prlimit(old.pid, resource.RLIMIT_FSIZE, (4096, 4096))
+        self.assertNotEqual(self.command("snapshot", wid, head).returncode, 0)
+        self.assertEqual(old.wait(timeout=5), -signal.SIGXFSZ)
+        self.assertEqual((history / ".save").stat().st_size, 4096)
+        self.socket.unlink()  # confirmed dead, private fixture
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        self.assertEqual(list(history.iterdir()), [previous])
+        self.assertEqual(self.ok("history", wid), receipt)
+        self.assertEqual(previous.read_bytes(), before)
+        self.assertEqual(self.ok("snapshot", wid, head).split()[4], "2")
+
     def test_import_admission_and_no_partial_copies(self):
         source = self.sample()
         outside = self.root / "outside"

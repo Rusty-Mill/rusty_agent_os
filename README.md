@@ -4,7 +4,8 @@ A portable, headless Rust operating system for resident and external agents.
 The kernel protects resources. Userspace understands agents.
 
 **Workbench bootstrap.** The Linux service has an owner-only management CLI.
-Owners can import and inspect managed copies. No workload execution, MCP or browser console.
+Owners can import managed copies, save checkpoints and compare revisions.
+No restore, workload execution, MCP or browser console.
 The native kernel is a parallel track, not a prerequisite for Workbench.
 
 ## Workbench · local service (#2041)
@@ -19,8 +20,9 @@ Tested on x86-64 Linux with rustc and Cargo 1.101.0, a system C linker, Bash
 and Python 3.14 (stdlib; use 3.11+). No external crates. From the repository
 root, use a short, executable temporary path on a trusted local filesystem.
 The following Bash example installs into a fresh user prefix, starts the
-foreground daemon, imports an approved sample twice, edits one copy, restarts
-with a new key and checks both IDs. Use a fresh directory for this example:
+foreground daemon, imports an approved sample twice, checkpoints one copy
+before and after an edit, restarts with a new key and checks both IDs and
+the diff. Use a fresh directory for this example:
 
 ```bash
 (
@@ -49,15 +51,21 @@ with a new key and checks both IDs. Use a fresh directory for this example:
   manage status  # running
   first=$(manage create sample)
   second=$(manage create sample)
-  read -r kind a rest <<< "$first"
+  read -r kind a head rest <<< "$first"
   read -r kind b rest <<< "$second"
   test "$a" != "$b"
+  before=$(manage snapshot "$a" "$head")
+  read -r kind workspace from rest <<< "$before"
   printf 'edited\n' > "$run/workspaces/$a/tree/note"
+  after=$(manage snapshot "$a" "$head")
+  read -r kind workspace to rest <<< "$after"
   manage stop    # stopping
   wait "$pid"    # verify exit, not just acknowledgment
   launch
   test "$(manage inspect "$a")" = "$first"
   test "$(manage inspect "$b")" = "$second"
+  test "$(manage history "$a")" = "$(printf '%s\n%s' "$before" "$after")"
+  test "$(manage diff "$a" "$from" "$to")" = 'M note'
   test "$(<"$run/workspaces/$a/tree/note")" = edited
   test "$(<"$run/approved/sample/note")" = original
   cmp "$run/approved/sample/note" "$run/workspaces/$b/tree/note"
@@ -85,8 +93,9 @@ the trusted controller until stop. No service manager or global install is requi
 - The only listener is `control.sock` (Unix stream, 0600). One request per
   connection: key line, exact `status`, `stop` or workspace request bytes, then
   write half-close. Service replies are LF-terminated `running`, `stopping`,
-  `unauthenticated` or `invalid_request`. Request frames of 128 bytes or more
-  and timed-out reads are dropped.
+  `unauthenticated` or `invalid_request`. Frames must be under 128 bytes
+  (192 for `snapshot` and `diff`), including key. Oversize or timed-out
+  reads are dropped.
   The daemon handles one connection at a time; this is not flood protection.
 
 ## Managed copies (#2042)
@@ -116,11 +125,51 @@ check `list` before retrying: every successful create makes a **new** copy.
   together by rename. Copies preserve names, bytes and empty directories, not
   permissions or extended metadata. Only the trusted owner may edit files under
   `workspaces/ID/tree/`; never edit the store, receipts or approval policy while
-  running. Manual edits do not advance the import head. There is no history,
-  agent grant or event API here. Never run imported files as the service user.
+  running. Manual edits do not advance the import head. There is no agent
+  grant or event API here. Never run imported files as the service user.
+
+## Owner checkpoints (#2043 · Workbench 0.2 history)
+
+Use the same private pipe as above. On the wire omit `raosd` and `PRIVATE_DIR`;
+the CLI strips the final `ok` line.
+
+| Command | Result |
+| --- | --- |
+| `raosd snapshot PRIVATE_DIR ID HEAD` | Save the quiescent managed tree. Supply the head from `inspect`; the checkpoint does not move it. Each save returns `snapshot ID REV HEAD SEQUENCE UNIX_MS`. |
+| `raosd history PRIVATE_DIR ID` | List these receipts in commit order, starting at sequence 1. The clock is informational. |
+| `raosd diff PRIVATE_DIR ID FROM TO` | Compare two saved `REV` IDs from this workspace, not an import head or the live tree. Empty output means no change. |
+
+`REV` is a fresh opaque 32-digit lowercase hex ID, even for identical trees.
+Diff reports `A path`, `D path`, `M path` (bytes or permissions), or
+`R old new`. A trailing `/` marks directories, including empty ones. Names
+outside ASCII letters, digits, `-._` are escaped bytewise as `%HH`. A unique
+removed and added entry with identical content and mode counts as a rename;
+an unchanged moved directory includes its children. This infers moves, not
+intent: duplicates and edited moves can appear as deletes and adds.
+
+- Finish all edits before saving. The import traversal and limits apply, plus
+  255-byte components and 1 MiB total path budget (charge one byte for root,
+  then each relative path's raw length plus two). Up to 512 saves per workspace.
+  Each stores a full independent copy of names, types, permission bits (0777),
+  empty directories and file bytes, not timestamps, ownership, ACLs or xattrs.
+  Allow disk space for every save and RAM for both trees plus indexes on diff.
+- `workspaces/ID/history/` is service-private. A single writer stages receipt
+  and tree together in `.save`, makes it read-only, syncs, rechecks the input,
+  renames to `REV` and syncs the directory. Startup discards abandoned stages;
+  after `commit_unknown`, timeout or disconnect check history before retrying.
+  This is append-only through the service, not protection against the trusted
+  UID modifying the store. The interruption test terminates a disposable daemon
+  mid-write with a per-process file size limit, not a power-loss simulation.
+- **Optional view only:** the [rusty_fuse candidates](docs/ecosystem.md#a-storage-experiment-before-the-kernel-boots)
+  could expose a read-only tree pinned to one revision. A merged or document
+  view does not commit a tree and its receipt together. Keep publication and
+  recovery in the daemon; before adding a mount, test revision pinning across
+  renames, stale handles, byte names and empty directories. No mount or FUSE
+  dependency was used or tested.
 
 Run unit checks and the installed-binary acceptance suite (including unauthorized
-requests, unsafe imports, copy independence, restart and socket cleanup):
+requests, unsafe imports, copy independence, restart, diffs, interrupted
+saves and socket cleanup):
 
 ```sh
 cargo test --offline --locked --manifest-path workbench/Cargo.toml

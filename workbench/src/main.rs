@@ -76,9 +76,14 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
     writeln!(io::stdout(), "ready")?;
     loop {
         let (mut stream, _) = listener.accept()?;
-        let Ok(request) = frame(&mut stream, budget, 128) else {
+        let Ok(request) = frame(&mut stream, budget, 192) else {
             continue;
         };
+        // Keep the original frame bound except for multi-ID commands.
+        let body = request.get(owner.0.len()..).unwrap_or_default();
+        if request.len() >= 128 && !body.starts_with(b"snapshot ") && !body.starts_with(b"diff ") {
+            continue;
+        }
         let result;
         let reply: &[u8] = match owner.authenticate(&request) {
             None => b"unauthenticated\n",
@@ -112,27 +117,31 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         io::Error::other(
-            "usage: raosd serve|status|stop|list PRIVATE_DIR or raosd create|inspect PRIVATE_DIR ID",
+            "usage: raosd serve|status|stop|list PRIVATE_DIR or \
+             raosd create|inspect|history PRIVATE_DIR ID or \
+             raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO",
         )
     };
     let op = args.next().ok_or_else(usage)?;
     let root = args.next().ok_or_else(usage)?;
-    let target = args.next();
-    if args.next().is_some()
-        || target.is_some() != matches!(op.to_str(), Some("create" | "inspect"))
-    {
-        return Err(usage());
-    }
     let root = Path::new(&root);
     validate_root(root)?;
     let path = root.join("control.sock");
     match op.to_str() {
-        Some("serve") => serve(root, timeout(root)?, OwnerKey::read()?),
-        Some(cmd @ ("status" | "stop" | "list" | "create" | "inspect")) => {
-            let command = match target {
-                Some(id) => format!("{cmd} {}", id.to_str().ok_or_else(usage)?),
-                None => cmd.to_owned(),
-            };
+        Some("serve") if args.next().is_none() => serve(root, timeout(root)?, OwnerKey::read()?),
+        Some(
+            cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
+            | "diff"),
+        ) => {
+            let mut command = cmd.to_owned();
+            for arg in args {
+                let arg = arg.to_str().ok_or_else(usage)?;
+                if matches!(cmd, "status" | "stop") || arg.contains(' ') {
+                    return Err(usage());
+                }
+                command.push(' ');
+                command.push_str(arg);
+            }
             if !matches!(cmd, "status" | "stop") && !workspace::valid_command(&command) {
                 return Err(usage());
             }
@@ -145,11 +154,15 @@ fn run() -> io::Result<()> {
             let data = frame(
                 &mut stream,
                 Duration::from_secs(60),
-                workspace::RESPONSE_LIMIT,
+                if cmd == "diff" {
+                    workspace::DIFF_LIMIT
+                } else {
+                    workspace::RESPONSE_LIMIT
+                },
             )?;
             let reply = std::str::from_utf8(&data).unwrap_or_default();
             match (cmd, reply) {
-                ("create" | "list" | "inspect", response)
+                ("create" | "list" | "inspect" | "history" | "snapshot" | "diff", response)
                     if response == "ok\n" || response.ends_with("\nok\n") =>
                 {
                     print!("{}", &response[..response.len() - 3]);
@@ -162,6 +175,9 @@ fn run() -> io::Result<()> {
                 ("create", "commit_unknown\n") => {
                     Err(io::Error::other("commit_unknown: list before retrying"))
                 }
+                ("snapshot", "commit_unknown\n") => Err(io::Error::other(
+                    "commit_unknown: check history before retrying",
+                )),
                 ("status", "running\n") | ("stop", "stopping\n") => {
                     print!("{reply}");
                     Ok(())
