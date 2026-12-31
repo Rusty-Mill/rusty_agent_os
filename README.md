@@ -4,8 +4,8 @@ A portable, headless Rust operating system for resident and external agents.
 The kernel protects resources. Userspace understands agents.
 
 **Workbench bootstrap.** The Linux service has an owner-only management CLI.
-Owners can import managed copies, save checkpoints and compare revisions.
-No restore, workload execution, MCP or browser console.
+Owners can import managed copies, checkpoint, compare, branch, restore and
+promote revisions without Git. No workload execution, MCP or browser console.
 The native kernel is a parallel track, not a prerequisite for Workbench.
 
 ## Workbench · local service (#2041)
@@ -22,7 +22,8 @@ root, use a short, executable temporary path on a trusted local filesystem.
 The following Bash example installs into a fresh user prefix, starts the
 foreground daemon, imports an approved sample twice, checkpoints one copy
 before and after an edit, restarts with a new key and checks both IDs and
-the diff. Use a fresh directory for this example:
+the diff. It then promotes a branch and restores the first checkpoint.
+Use a fresh directory for this example:
 
 ```bash
 (
@@ -67,6 +68,19 @@ the diff. Use a fresh directory for this example:
   test "$(manage history "$a")" = "$(printf '%s\n%s' "$before" "$after")"
   test "$(manage diff "$a" "$from" "$to")" = 'M note'
   test "$(<"$run/workspaces/$a/tree/note")" = edited
+  fork=$(manage branch "$a" "$to")
+  read -r kind child child_head rest <<< "$fork"
+  printf 'proposal\n' > "$run/workspaces/$child/tree/note"
+  candidate=$(manage snapshot "$child" "$child_head")
+  read -r kind workspace rev rest <<< "$candidate"
+  accepted=$(manage promote "$a" "$child" "$rev")
+  read -r kind workspace new_head rest <<< "$accepted"
+  test "$new_head" != "$head"
+  test "$(<"$run/workspaces/$a/tree/note")" = proposal
+  manage restore "$a" "$new_head" "$from"
+  manage evidence "$a"
+  test "$(<"$run/workspaces/$a/tree/note")" = original
+  test "$(<"$run/workspaces/$child/tree/note")" = proposal
   test "$(<"$run/approved/sample/note")" = original
   cmp "$run/approved/sample/note" "$run/workspaces/$b/tree/note"
   manage list
@@ -94,7 +108,7 @@ the trusted controller until stop. No service manager or global install is requi
   connection: key line, exact `status`, `stop` or workspace request bytes, then
   write half-close. Service replies are LF-terminated `running`, `stopping`,
   `unauthenticated` or `invalid_request`. Frames must be under 128 bytes
-  (192 for `snapshot` and `diff`), including key. Oversize or timed-out
+  (192 for `snapshot`, `diff`, `branch`, `restore` and `promote`), including key. Oversize or timed-out
   reads are dropped.
   The daemon handles one connection at a time; this is not flood protection.
 
@@ -103,7 +117,7 @@ the trusted controller until stop. No service manager or global install is requi
 Use the same owner key on stdin for `raosd create PRIVATE_DIR SOURCE`,
 `raosd list PRIVATE_DIR` and `raosd inspect PRIVATE_DIR ID`. Only the daemon
 reads or publishes workspace records. Wire commands are `create SOURCE`, `list`
-and `inspect ID`. Success returns `workspace ID INITIAL_HEAD SOURCE` lines
+and `inspect ID`. Success returns `workspace ID CURRENT_HEAD SOURCE` lines
 (list sorted by ID) followed by `ok` on its own line, which the CLI strips.
 The two opaque IDs are 32 lowercase hex digits each. Denials include `forbidden`
 and `enforcement_unavailable`. After `commit_unknown`, timeout or disconnect,
@@ -125,7 +139,7 @@ check `list` before retrying: every successful create makes a **new** copy.
   together by rename. Copies preserve names, bytes and empty directories, not
   permissions or extended metadata. Only the trusted owner may edit files under
   `workspaces/ID/tree/`; never edit the store, receipts or approval policy while
-  running. Manual edits do not advance the import head. There is no agent
+  running. Manual edits do not advance the head. There is no agent
   grant or event API here. Never run imported files as the service user.
 
 ## Owner checkpoints (#2043 · Workbench 0.2 history)
@@ -167,9 +181,58 @@ intent: duplicates and edited moves can appear as deletes and adds.
   renames, stale handles, byte names and empty directories. No mount or FUSE
   dependency was used or tested.
 
+## Branch, restore and promote (#2044 · Workbench 0.2)
+
+Use the owner pipe and ID format above. The first three commands return the
+affected `workspace ID CURRENT_HEAD SOURCE` row. No command writes to the
+approved source or installs a revision.
+
+| Command | Effect |
+| --- | --- |
+| `raosd branch PRIVATE_DIR ID REV` | Create a new managed copy at a saved checkpoint, not at the live tree. It has an independent ID, head and empty checkpoint history. |
+| `raosd restore PRIVATE_DIR ID HEAD REV` | Replace this copy with its own saved checkpoint. Supply the current head from `inspect`. |
+| `raosd promote PRIVATE_DIR PARENT CHILD REV` | Accept the named child checkpoint into its direct managed parent. No merge. Both copies must still match the reviewed revisions. |
+| `raosd evidence PRIVATE_DIR ID` | List the branch origin, if any, then successful head changes in commit order. |
+
+Promotion checks the parent's head and complete live tree against the branch
+point, and the child's head and live tree against `REV`. This includes unsaved
+changes to bytes, names, empty directories and supported permission bits.
+Known old heads or mismatches give `stale_revision`, even if a later restore
+recreated the same bytes under a new head. Unknown or foreign IDs give
+`forbidden`. To try again after a parent change, review a fresh branch.
+
+Restore and promotion **always checkpoint the displaced tree** (including
+unsaved on-disk edits) and issue a fresh head. Keep a free checkpoint slot;
+if the automatic backup cannot be made, the replacement is refused. Read
+`history` to compare or restore the backup. `evidence` reports:
+
+```text
+branch CHILD FIRST_HEAD PARENT BASE_HEAD BASE_REV
+restore ID OLD_HEAD NEW_HEAD BACKUP_REV ID REV
+promote ID OLD_HEAD NEW_HEAD BACKUP_REV CHILD REV
+```
+
+Only `tree/` is reconstructed. Service-private `branch`, `change-N` and
+checkpoint files are append-only through the daemon. The receipt binds initial
+and current heads. Configuration, current owner key and external audit are
+not restored. These are local operation receipts, not a grant system or a
+protected audit of all requests. Keep credentials out of managed data.
+
+Use quiescent trees, close editors before switching and reopen by path. Reserve
+space for a full replacement and backup, memory for up to three images plus
+indexes and descriptors for both live trees. The local filesystem must support
+hard links and Linux `renameat2(RENAME_EXCHANGE)`. A single writer stages an
+entire workspace under `.import`, linking only immutable service records, never
+live data. It syncs the new files and directories, rechecks the pinned inputs,
+exchanges the two directories atomically and syncs the parent before cleanup.
+Restart discards whichever generation is under `.import` before serving. After
+`commit_unknown` or lost acknowledgment, restart if needed and check `list`,
+`history` and `evidence` before retrying. No concurrent-writer, power-loss or
+same-UID tamper resistance is claimed.
+
 Run unit checks and the installed-binary acceptance suite (including unauthorized
 requests, unsafe imports, copy independence, restart, diffs, interrupted
-saves and socket cleanup):
+saves and restores, stale promotion and socket cleanup):
 
 ```sh
 cargo test --offline --locked --manifest-path workbench/Cargo.toml

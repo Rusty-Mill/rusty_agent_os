@@ -136,6 +136,283 @@ class Service(unittest.TestCase):
         self.assertEqual(self.ok("history", wid), "".join(receipts))
         self.assertEqual(self.ok("inspect", wid), row)
 
+    def test_branch_is_an_independent_copy_of_the_named_checkpoint(self):
+        source = self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        store = self.root / "workspaces"
+        tree = store / wid / "tree"
+        odd = os.fsdecode(b"line\n\xff")
+        (tree / odd).write_bytes(b"\x00\xff")
+        (tree / odd).chmod(0o751)
+        (tree / "empty").chmod(0o550)
+        rev = self.ok("snapshot", wid, head).split()[2]
+        (tree / odd).unlink()
+        (tree / "src/data").write_bytes(b"later")
+        fork = self.ok("branch", wid, rev)
+        _, child, first, name = fork.split()
+        self.assertNotEqual(child, wid)
+        self.assertNotEqual(first, head)
+        self.assertEqual(name, "sample")
+        copy = store / child / "tree"
+        self.assertEqual((copy / odd).read_bytes(), b"\x00\xff")
+        self.assertEqual((copy / odd).stat().st_mode & 0o777, 0o751)
+        self.assertEqual((copy / "empty").stat().st_mode & 0o777, 0o550)
+        self.assertEqual((copy / "src/data").read_bytes(), b"original\x00")
+        (copy / "src/data").write_bytes(b"child")
+        self.assertEqual((tree / "src/data").read_bytes(), b"later")
+        self.assertEqual((source / "src/data").read_bytes(), b"original\x00")
+        self.assertEqual(self.ok("history", child), "")
+        self.assertIn(b"forbidden", self.command("branch", child, rev).stderr)
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.start()
+        self.assertEqual(self.ok("inspect", child), fork)
+        self.assertEqual(self.ok("evidence", child), f"branch {child} {first} {wid} {head} {rev}\n")
+
+    def test_restore_preserves_unsaved_state_and_current_authority(self):
+        source = self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        private = self.root / "workspaces" / wid
+        tree = private / "tree"
+        (tree / "src/data").chmod(0o750)
+        (tree / "src").chmod(0o550)
+        (tree / "workbench.conf").touch(mode=0o600)
+        baseline = self.ok("snapshot", wid, head)
+        rev = baseline.split()[2]
+        fork = self.ok("branch", wid, rev)
+        sibling = self.root / "workspaces" / fork.split()[1] / "tree/src/data"
+        sibling.write_bytes(b"sibling")
+        (tree / "src").chmod(0o700)
+        (tree / "src/data").rename(tree / "failed")
+        (tree / "empty").rmdir()
+        bad = self.ok("snapshot", wid, head)
+        (tree / "failed").write_bytes(b"unsaved\x00")
+        (tree / "extra").mkdir(mode=0o700)
+        images = {p: p.read_bytes() for p in (private / "history").iterdir()}
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        old_key = self.key
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.config.write_bytes(b"request_timeout_ms=444\n")
+        audit = self.root / "audit"
+        audit.write_bytes(b"protected")
+        server = self.start()
+        cmd = f"restore {wid} {head} {rev}".encode()
+        self.assertEqual(self.request(old_key + cmd), b"unauthenticated\n")
+        result = self.ok("restore", wid, head, rev)
+        new = result.split()[2]
+        self.assertNotEqual(head, new)
+        self.assertEqual(result, self.ok("inspect", wid))
+        self.assertEqual((tree / "src/data").read_bytes(), b"original\x00")
+        self.assertEqual((tree / "src/data").stat().st_mode & 0o777, 0o750)
+        self.assertEqual((tree / "src").stat().st_mode & 0o777, 0o550)
+        self.assertTrue((tree / "empty").is_dir())
+        self.assertFalse((tree / "failed").exists())
+        self.assertFalse((tree / "extra").exists())
+        self.assertEqual(self.config.read_bytes(), b"request_timeout_ms=444\n")
+        self.assertEqual(self.request(old_key + b"list"), b"unauthenticated\n")
+        self.assertEqual(audit.read_bytes(), b"protected")
+        history = self.ok("history", wid)
+        self.assertTrue(history.startswith(baseline + bad))
+        saved = history.splitlines()[2].split()[2]
+        self.assertIn("M failed", self.ok("diff", wid, bad.split()[2], saved))
+        self.assertEqual({p: p.read_bytes() for p in images}, images)
+        evidence = self.ok("evidence", wid)
+        self.assertEqual(evidence, f"restore {wid} {head} {new} {saved} {wid} {rev}\n")
+        self.assertEqual(self.request(self.key + cmd), b"stale_revision\n")
+        self.assertIn(b"stale_revision", self.command("snapshot", wid, head).stderr)
+        self.assertEqual(self.ok("history", wid), history)
+        now = self.ok("snapshot", wid, new).split()[2]
+        self.assertEqual(self.ok("diff", wid, rev, now), "")
+        self.ok("stop")
+        self.assertEqual(server.wait(timeout=5), 0)
+        self.start()
+        self.assertEqual(self.ok("inspect", wid), result)
+        self.ok("restore", wid, new, saved)
+        self.assertEqual((tree / "failed").read_bytes(), b"unsaved\x00")
+        self.assertTrue((tree / "extra").is_dir())
+        self.assertTrue(self.ok("evidence", wid).startswith(evidence))
+        self.assertEqual(sibling.read_bytes(), b"sibling")
+        self.assertEqual((source / "src/data").read_bytes(), b"original\x00")
+
+    def test_promote_requires_clean_unchanged_parent_and_reviewed_child(self):
+        original = self.sample()
+        old = self.start()
+        _, parent, head, _ = self.ok("create", "sample").split()
+        base = self.ok("snapshot", parent, head).split()[2]
+        _, child, fork_head, _ = self.ok("branch", parent, base).split()
+        _, sibling, other, _ = self.ok("branch", parent, base).split()
+        store = self.root / "workspaces"
+        target = store / parent / "tree/src/data"
+        proposed = store / child / "tree/src/data"
+        proposed.write_bytes(b"accepted\x00")
+        proposed.chmod(0o750)
+        rev = self.ok("snapshot", child, fork_head).split()[2]
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        args = ("promote", parent, child, rev)
+        before = self.ok("history", parent)
+        self.assertEqual(self.request(b"x" * 64 + b"\n" + " ".join(args).encode()), b"unauthenticated\n")
+        for wrong in ((sibling, child, rev), (parent, child, base),
+                      (parent, sibling, rev), (parent, parent, base)):
+            self.assertIn(b"forbidden", self.command("promote", *wrong).stderr)
+        for file in (target, proposed):
+            contents = file.read_bytes()
+            file.write_bytes(b"new edits")  # same size; neither live edit moves a head
+            self.assertIn(b"stale_revision", self.command(*args).stderr)
+            self.assertEqual(file.read_bytes(), b"new edits")
+            file.write_bytes(contents)
+        target.chmod(0o700)
+        self.assertIn(b"stale_revision", self.command(*args).stderr)
+        target.chmod(0o600)
+        extra = target.parent / "extra"
+        extra.mkdir(mode=0o700)
+        self.assertIn(b"stale_revision", self.command(*args).stderr)
+        extra.rmdir()
+        self.assertEqual(self.ok("history", parent), before)
+        self.assertEqual(self.ok("evidence", parent), "")
+        result = self.ok(*args)
+        new = result.split()[2]
+        self.assertNotEqual(head, new)
+        self.assertEqual(result, self.ok("inspect", parent))
+        self.assertEqual(target.read_bytes(), b"accepted\x00")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o750)
+        self.assertNotEqual(target.stat().st_ino, proposed.stat().st_ino)
+        self.assertEqual((original / "src/data").read_bytes(), b"original\x00")
+        self.assertEqual((store / sibling / "tree/src/data").read_bytes(), b"original\x00")
+        saved = self.ok("history", parent).splitlines()[-1].split()[2]
+        self.assertEqual(self.ok("diff", parent, base, saved), "")
+        self.assertEqual(self.ok("evidence", parent), f"promote {parent} {head} {new} {saved} {child} {rev}\n")
+        # Returning to identical bytes does not resurrect an old fork point.
+        self.ok("restore", parent, new, base)
+        self.assertIn(b"stale_revision", self.command(*args).stderr)
+        self.assertIn(b"stale_revision", self.command("promote", parent, sibling,
+                      self.ok("snapshot", sibling, other).split()[2]).stderr)
+        self.assertEqual(target.read_bytes(), b"original\x00")
+        self.assertEqual(proposed.read_bytes(), b"accepted\x00")
+
+    def test_restore_paths_longer_than_a_single_syscall(self):
+        self.sample()
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        tree = self.root / "workspaces" / wid / "tree"
+        component = "deep" * 55
+
+        def descend(create=False):
+            fd = os.open(tree, os.O_DIRECTORY)
+            try:
+                for _ in range(21):
+                    if create:
+                        os.mkdir(component, 0o700, dir_fd=fd)
+                    child = os.open(component, os.O_DIRECTORY, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+        fd = descend(True)
+        os.close(fd)
+        rev = self.ok("snapshot", wid, head).split()[2]
+        fd = descend()
+        try:
+            os.mkdir("edit", 0o700, dir_fd=fd)
+        finally:
+            os.close(fd)
+        result = self.ok("restore", wid, head, rev)
+        fd = descend()
+        try:
+            self.assertEqual(os.listdir(fd), [])
+        finally:
+            os.close(fd)
+        self.assertFalse((self.root / "workspaces/.import").exists())
+        self.ok("stop")
+        self.assertEqual(server.wait(timeout=5), 0)
+        self.start()
+        self.assertEqual(self.ok("inspect", wid), result)
+
+    def test_interrupted_restore_drops_staged_backup_not_live_state(self):
+        import resource
+        import signal
+
+        self.sample()
+        server = self.start()
+        row = self.ok("create", "sample")
+        _, wid, head, _ = row.split()
+        private = self.root / "workspaces" / wid
+        file = private / "tree/src/data"
+        file.write_bytes(b"checkpoint" * 8192)
+        before = self.ok("snapshot", wid, head)
+        rev = before.split()[2]
+        file.write_bytes(b"unsaved")
+        resource.prlimit(server.pid, resource.RLIMIT_CORE, (0, 0))
+        resource.prlimit(server.pid, resource.RLIMIT_FSIZE, (4096, 4096))
+        self.assertNotEqual(self.command("restore", wid, head, rev).returncode, 0)
+        self.assertEqual(server.wait(timeout=5), -signal.SIGXFSZ)
+        stage = private.parent / ".import"
+        self.assertEqual((stage / "tree/src/data").stat().st_size, 4096)
+        self.assertEqual(len(list((stage / "history").iterdir())), 2)
+        self.assertEqual((private / "history" / rev).stat().st_nlink, 2)
+        self.socket.unlink()
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        self.assertFalse(stage.exists())
+        self.assertEqual(file.read_bytes(), b"unsaved")
+        self.assertEqual(self.ok("inspect", wid), row)
+        self.assertEqual(self.ok("history", wid), before)
+        self.assertEqual(self.ok("evidence", wid), "")
+        self.ok("restore", wid, head, rev)
+        self.assertEqual(file.read_bytes(), b"checkpoint" * 8192)
+
+    def test_missing_transition_cannot_resurrect_a_stale_head(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        rev = self.ok("snapshot", wid, head).split()[2]
+        _, child, first, _ = self.ok("branch", wid, rev).split()
+        candidate = self.ok("snapshot", child, first).split()[2]
+        self.ok("restore", wid, head, rev)
+        (self.root / "workspaces" / wid / "change-1").unlink()
+        for args in (("inspect", wid), ("evidence", wid), ("promote", wid, child, candidate)):
+            self.assertIn(b"enforcement_unavailable", self.command(*args).stderr)
+
+    def test_revision_scope_bad_live_tree_and_old_candidate_fail_closed(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        baseline = self.ok("snapshot", wid, head)
+        rev = baseline.split()[2]
+        _, child, first, _ = self.ok("branch", wid, rev).split()
+        proposal = self.ok("snapshot", child, first).split()[2]
+        for cmd in (f"branch {wid} {rev}", f"evidence {child}"):
+            self.assertEqual(self.request(b"x" * 64 + b"\n" + cmd.encode()), b"unauthenticated\n")
+        for cmd in (f"restore {wid} {first} {rev}", f"restore {wid} {head} {proposal}",
+                    f"branch {wid} {proposal}"):
+            self.assertEqual(self.request(self.key + cmd.encode()), b"forbidden\n")
+        for cmd in (f"restore {wid} {head} ../", f"promote {wid} {child}", f"branch {wid} /tmp"):
+            self.assertEqual(self.request(self.key + cmd.encode()), b"invalid_request\n")
+        private = self.root / "workspaces" / wid
+        link = private / "tree/bad"
+        link.symlink_to(self.config)
+        for args in (("restore", wid, head, rev), ("promote", wid, child, proposal)):
+            self.assertIn(b"enforcement_unavailable", self.command(*args).stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertFalse((private.parent / ".import").exists())
+        link.unlink()
+        origin = self.ok("evidence", child)
+        new = self.ok("restore", child, first, proposal).split()[2]
+        self.assertTrue(self.ok("evidence", child).startswith(origin))
+        self.assertIn(b"stale_revision", self.command("promote", wid, child, proposal).stderr)
+        self.assertEqual(self.ok("history", wid), baseline)
+        self.assertEqual(self.ok("evidence", wid), "")
+        fresh = self.ok("snapshot", child, new).split()[2]
+        self.ok("promote", wid, child, fresh)
+
     def test_diff_after_restart_uses_only_committed_trees(self):
         self.sample()
         old = self.start()

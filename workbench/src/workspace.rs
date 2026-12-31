@@ -7,10 +7,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 mod history;
+mod revision;
 
 const LIMIT: usize = 512;
 const STAGE: &str = ".import";
-pub const RESPONSE_LIMIT: usize = 160 * LIMIT + 16;
+pub const RESPONSE_LIMIT: usize = 224 * (LIMIT + 1) + 16;
 // Two 1 MiB path budgets, triple expansion for %HH, plus record delimiters.
 pub const DIFF_LIMIT: usize = 7 << 20;
 
@@ -37,12 +38,12 @@ fn fresh_id() -> io::Result<String> {
 pub fn valid_command(command: &str) -> bool {
     match command.split_once(' ') {
         Some(("create", name)) => valid_source(name),
-        Some(("inspect" | "history", id)) => valid_id(id),
-        Some(("diff", args)) => {
+        Some(("inspect" | "history" | "evidence", id)) => valid_id(id),
+        Some(("diff" | "restore" | "promote", args)) => {
             let mut ids = args.split(' ');
             (0..3).all(|_| ids.next().is_some_and(valid_id)) && ids.next().is_none()
         }
-        Some(("snapshot", args)) => args
+        Some(("snapshot" | "branch", args)) => args
             .split_once(' ')
             .is_some_and(|(id, head)| valid_id(id) && valid_id(head)),
         None => command == "list",
@@ -73,7 +74,7 @@ impl Store {
         match abandoned.symlink_metadata() {
             Ok(_) => {
                 validate_root(&abandoned)?;
-                fs::remove_dir_all(abandoned)?;
+                revision::discard(&abandoned)?;
                 File::open(&workspaces)?.sync_all()?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -103,17 +104,21 @@ impl Store {
     }
 
     fn inspect(&self, id: &str) -> io::Result<String> {
-        let (row, _) = self.receipt(id)?;
+        let state = self.state(id)?;
         validate_root(&self.workspaces.join(id).join("tree"))?;
-        Ok(row)
+        Ok(state.row())
     }
 
-    fn receipt(&self, id: &str) -> io::Result<(String, String)> {
+    fn state(&self, id: &str) -> io::Result<revision::State> {
         let dir = self.workspaces.join(id);
         validate_root(&dir)?;
         let record = dir.join("receipt");
         let meta = record.symlink_metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > 128 || meta.mode() & 0o777 != 0o600
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != dir.metadata()?.uid()
+            || meta.len() > 160
+            || meta.mode() & 0o777 != 0o600
         {
             return Err(corrupt());
         }
@@ -124,11 +129,10 @@ impl Store {
             .split(' ')
             .collect();
         match fields.as_slice() {
-            ["workspace", wid, head, name]
+            ["workspace", wid, head, name, binding @ ..]
                 if *wid == id && valid_id(head) && valid_source(name) =>
             {
-                let head = head.to_string();
-                Ok((row, head))
+                revision::State::read(dir, id, head, name, binding)
             }
             _ => Err(corrupt()),
         }
@@ -147,27 +151,38 @@ impl Store {
         Ok(ids)
     }
 
-    fn create(&self, name: &str, source: &import::Source) -> io::Result<String> {
+    fn create<'a>(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&Path, &str, &str) -> io::Result<Option<import::Pending<'a>>>,
+    ) -> io::Result<String> {
         let ids = self.ids()?;
         let id = fresh_id()?;
         if ids.len() == LIMIT || ids.contains(&id) {
             return Err(corrupt());
         }
-        let row = format!("workspace {id} {} {name}\n", fresh_id()?);
+        let head = fresh_id()?;
+        let row = format!("workspace {id} {head} {name}\n");
         let parent = File::open(&self.workspaces)?;
         let stage = self.workspaces.join(STAGE);
         import::private_dir(&stage)?;
         let publish = || {
-            let pending = source.copy(&stage.join("tree"))?;
+            let pending = prepare(&stage, &id, &head)?;
             let mut file = import::private_file(&stage.join("receipt"))?;
-            file.write_all(row.as_bytes())?;
+            if stage.join("branch").try_exists()? {
+                writeln!(file, "workspace {id} {head} {name} branch {head}")?;
+            } else {
+                file.write_all(row.as_bytes())?;
+            }
             file.sync_all()?;
             File::open(&stage)?.sync_all()?;
-            pending.check()?;
+            if let Some(pending) = pending {
+                pending.check()?;
+            }
             fs::rename(&stage, self.workspaces.join(id))
         };
         if let Err(error) = publish() {
-            fs::remove_dir_all(stage)?;
+            revision::discard(&stage)?;
             return Err(error);
         }
         // Rename already committed the whole workspace. A failed durability
@@ -185,7 +200,9 @@ impl Store {
                 let Some(source) = self.approved.get(name).filter(|s| s.check().is_ok()) else {
                     return Ok("forbidden\n".into());
                 };
-                self.create(name, source)
+                self.create(name, |stage, _, _| {
+                    source.copy(&stage.join("tree")).map(Some)
+                })
             }
             Some(("inspect", id)) => {
                 if self.workspaces.join(id).symlink_metadata().is_err() {
@@ -193,14 +210,24 @@ impl Store {
                 }
                 Ok(format!("{}ok\n", self.inspect(id)?))
             }
-            Some((op @ ("history" | "snapshot" | "diff"), args)) => {
+            Some((
+                op @ ("history" | "snapshot" | "diff" | "branch" | "evidence" | "restore"
+                | "promote"),
+                args,
+            )) => {
                 let (id, rest) = args.split_once(' ').unwrap_or((args, ""));
                 let dir = self.workspaces.join(id);
                 if dir.symlink_metadata().is_err() {
                     return Ok("forbidden\n".into());
                 }
-                let (_, head) = self.receipt(id)?;
-                history::request(&dir, id, &head, op, rest)
+                let state = self.state(id)?;
+                match op {
+                    "branch" => self.branch(&state, rest),
+                    "evidence" => Ok(state.evidence + "ok\n"),
+                    "restore" => self.restore(&state, rest),
+                    "promote" => self.promote(&state, rest),
+                    _ => history::request(&state, op, rest),
+                }
             }
             None if command == "list" => {
                 let mut result = String::new();

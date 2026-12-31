@@ -81,7 +81,12 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
         };
         // Keep the original frame bound except for multi-ID commands.
         let body = request.get(owner.0.len()..).unwrap_or_default();
-        if request.len() >= 128 && !body.starts_with(b"snapshot ") && !body.starts_with(b"diff ") {
+        if request.len() >= 128
+            && !matches!(
+                body.split(|b| *b == b' ').next(),
+                Some(b"snapshot" | b"diff" | b"branch" | b"restore" | b"promote")
+            )
+        {
             continue;
         }
         let result;
@@ -118,8 +123,9 @@ fn run() -> io::Result<()> {
     let usage = || {
         io::Error::other(
             "usage: raosd serve|status|stop|list PRIVATE_DIR or \
-             raosd create|inspect|history PRIVATE_DIR ID or \
-             raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO",
+             raosd create|inspect|history|evidence PRIVATE_DIR ID or raosd branch PRIVATE_DIR ID REV or \
+             raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
+             raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV",
         )
     };
     let op = args.next().ok_or_else(usage)?;
@@ -131,7 +137,7 @@ fn run() -> io::Result<()> {
         Some("serve") if args.next().is_none() => serve(root, timeout(root)?, OwnerKey::read()?),
         Some(
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
-            | "diff"),
+            | "diff" | "branch" | "evidence" | "restore" | "promote"),
         ) => {
             let mut command = cmd.to_owned();
             for arg in args {
@@ -162,17 +168,20 @@ fn run() -> io::Result<()> {
             )?;
             let reply = std::str::from_utf8(&data).unwrap_or_default();
             match (cmd, reply) {
-                ("create" | "list" | "inspect" | "history" | "snapshot" | "diff", response)
-                    if response == "ok\n" || response.ends_with("\nok\n") =>
-                {
+                (
+                    "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
+                    | "evidence" | "restore" | "promote",
+                    response,
+                ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);
                     Ok(())
                 }
                 (_, "forbidden\n") => Err(io::Error::other("forbidden")),
+                (_, "stale_revision\n") => Err(io::Error::other("stale_revision")),
                 (_, "enforcement_unavailable\n") => {
                     Err(io::Error::other("enforcement_unavailable"))
                 }
-                ("create", "commit_unknown\n") => {
+                ("create" | "branch" | "restore" | "promote", "commit_unknown\n") => {
                     Err(io::Error::other("commit_unknown: list before retrying"))
                 }
                 ("snapshot", "commit_unknown\n") => Err(io::Error::other(

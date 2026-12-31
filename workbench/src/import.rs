@@ -30,7 +30,7 @@ fn pin(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn handle(file: &File) -> PathBuf {
+pub(crate) fn handle(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
