@@ -23,7 +23,9 @@ pub(super) fn valid(command: &str) -> bool {
             id,
         ] => valid_id(id),
         ["run", wid, head, wall] => valid_id(wid) && valid_id(head) && bounded(wall, 5000),
-        ["accept", run, target, output] => [run, target, output].into_iter().all(|id| valid_id(id)),
+        ["accept" | "reject", run, target, output] => {
+            [run, target, output].into_iter().all(|id| valid_id(id))
+        }
         ["scope"] => true,
         _ => false,
     }
@@ -85,6 +87,7 @@ impl Controller {
         }
         match command.split(' ').collect::<Vec<_>>().as_slice() {
             ["accept", run, target, output] => self.accept(store, run, target, output),
+            ["reject", run, target, output] => self.reject(store, run, target, output),
             [op @ ("status-run" | "result" | "preview" | "cancel"), id] => Ok(self
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
@@ -167,7 +170,7 @@ impl Controller {
                     return deny(op, "forbidden");
                 }
                 ["preview", _] => return deny("preview", "forbidden"),
-                ["accept", ..] => return deny("accept", "forbidden"),
+                [op @ ("accept" | "reject"), ..] => return deny(op, "forbidden"),
                 ["run", target, head, ms] if *target == wid => {
                     let state = store.state(wid)?;
                     if !state.known_head(head) {
@@ -241,6 +244,38 @@ impl Controller {
         }
     }
 
+    fn reject(&self, store: &Store, run: &str, target: &str, output: &str) -> io::Result<String> {
+        let deny = |reason| Ok(store.denied("reject", Some(run), reason));
+        if self.quarantine {
+            return deny("enforcement_unavailable");
+        }
+        if self.active() {
+            return deny("busy");
+        }
+        let Some(("completed", Some(p))) = store.events.lookup(run, None)? else {
+            return deny("forbidden");
+        };
+        if p.output != output {
+            return deny("stale_revision");
+        }
+        let parent = store.state(&p.parent)?;
+        let (_, original_target) = history::image(&parent, &p.checkpoint)?.ok_or_else(corrupt)?;
+        if original_target != target {
+            return deny("stale_revision");
+        }
+        if !p.rejected {
+            let child = store.state(&p.child)?;
+            let (_, output_head) = history::image(&child, output)?.ok_or_else(corrupt)?;
+            if parent.head != target || child.head != output_head {
+                return deny("stale_revision");
+            }
+            if store.events.reject_result(run, target)?.is_none() {
+                return Ok("commit_unknown\n".into());
+            }
+        }
+        Ok(format!("review {run} rejected\nok\n"))
+    }
+
     fn view(
         &self,
         store: &Store,
@@ -285,8 +320,10 @@ impl Controller {
             p.parent, p.checkpoint, p.child, p.output
         );
         Ok(Some(if op == "preview" {
+            let paths = diff.strip_suffix("ok\n").ok_or_else(corrupt)?;
+            let review = if p.rejected { "review rejected\n" } else { "" };
             format!(
-                "preview {binding} {target} {output_head} {} {}\n{diff}",
+                "preview {binding} {target} {output_head} {} {}\n{paths}{review}ok\n",
                 parent.head, child.head
             )
         } else {

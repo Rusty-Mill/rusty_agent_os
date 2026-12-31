@@ -14,6 +14,55 @@ import test_service
 
 
 class Live(test_service.Service):
+    def test_owner_reject_is_durable_and_never_promotes(self):
+        old, wid, head, agent, original = self.edit_fixture()
+        run = self.agent(agent, 'run', wid, head, '5000').split()[1]
+        self.wait_run(run, 'completed')
+        _, _, _, _, child, output = self.ok('result', run).splitlines()[0].split()
+        child_head = self.ok('inspect', child).split()[2]
+        paths = [self.root / 'workspaces' / item / 'tree/note' for item in (wid, child)] + [original]
+        before = [p.read_bytes() for p in paths]
+        code = secrets.token_hex(32)
+        with serve.Console(self.root, self.key, code) as gateway:
+            worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
+            worker.start()
+
+            def reject(target=head, token=code, origin=f'http://{gateway.host}'):
+                conn = http.client.HTTPConnection('127.0.0.1', gateway.server_port, timeout=5)
+                try:
+                    conn.request('POST', f'/api/runs/{run}/reject/{target}/{output}',
+                                 headers={'Authorization': 'Bearer ' + token, 'Origin': origin})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            try:
+                self.assertEqual(reject(origin='http://other.invalid')[0], 403)
+                self.assertEqual(reject(token='wrong')[0], 401)
+                self.agent(agent, 'reject', run, head, output, denied=True)
+                self.assertEqual(reject(target=secrets.token_hex(16)), (409, {'error': 'stale_revision'}))
+                expected = (200, {'run': run, 'state': 'rejected'})
+                self.assertEqual(reject(), expected)
+                self.assertEqual(self.ok('inspect', wid).split()[2], head)
+                self.assertEqual(self.ok('inspect', child).split()[2], child_head)
+                self.ok('stop')
+                old.wait(timeout=5)
+                self.start()
+                self.assertEqual(reject(), expected)
+                self.assertEqual(self.ok('inspect', wid).split()[2], head)
+                self.assertEqual(self.ok('inspect', child).split()[2], child_head)
+                for args in [('accept', run, head, output), ('promote', wid, child, output)]:
+                    self.assertIn(b'forbidden', self.command(*args).stderr)
+                row, = [row for row in self.events(wid) if row['op'] == 'reject']
+                self.assertEqual((row['subject'], row['review_run'], row['input'], row['checkpoint'], row['result']),
+                                 ('owner', run, head, output, 'rejected'))
+                self.assertEqual(before, [p.read_bytes() for p in paths])
+                self.assertEqual(self.ok('inspect', wid).split()[2], head)
+            finally:
+                gateway.shutdown()
+                worker.join(timeout=5)
+
     def test_owner_accept_promotes_only_the_exact_preview(self):
         old, wid, head, agent, original = self.edit_fixture()
         run = self.agent(agent, 'run', wid, head, '5000').split()[1]
@@ -59,6 +108,7 @@ class Live(test_service.Service):
                 new_head = self.ok('inspect', wid).split()[2]
                 self.assertNotEqual(new_head, head)
                 self.assertEqual((status, result), (200, dict(run=run, state='accepted', parent=wid, head=new_head)))
+                self.assertIn(b'stale_revision', self.command('reject', run, head, output).stderr)
                 self.assertEqual((parent_note.read_bytes(), child_note.read_bytes(), original.read_bytes()),
                                  (after, after, before))
                 self.ok('stop')
@@ -232,6 +282,7 @@ class Live(test_service.Service):
 
 if __name__ == '__main__':
     unittest.main(defaultTest=['Live.test_run_and_publications_match_cli',
+                               'Live.test_owner_reject_is_durable_and_never_promotes',
                                'Live.test_owner_accept_promotes_only_the_exact_preview',
                                'Live.test_owner_cancel_requires_origin_and_code_and_audits_stop',
                                'Live.test_owner_previews_saved_result_and_original_target_after_head_changes'])

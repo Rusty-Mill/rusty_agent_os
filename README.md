@@ -239,6 +239,10 @@ cargo test --offline --locked --manifest-path workbench/Cargo.toml
 python3 -B workbench/test_service.py -v
 ```
 
+For the bounded worker and scoped agent grants, see [Workbench runs](docs/workbench/runs.md)
+and the [local MCP adapter](workbench/mcp/README.md). The [owner console](workbench/console/README.md)
+shows real workspaces and events and supports cancellation and saved-result review.
+
 ## Foundation checks
 
 From the repository root on Linux with Python 3.11+:

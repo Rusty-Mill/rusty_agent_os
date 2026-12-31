@@ -1,4 +1,4 @@
-# Workbench owner console (#2051)
+# Workbench owner console (#2051–#2052)
 
 Graph, inventory and timeline for one trusted local Workbench owner.
 Use a modern browser on the **same trusted Linux host** as the daemon. Do not
@@ -45,12 +45,23 @@ new owner key, stop and relaunch the console with that key.
   recorded target parent revision, saved child head and both heads at the time
   of the request. Differences flag a stale head; matching IDs do not rule out
   unsaved live changes. `M note` means the file changed; no content is served.
-  Preview never publishes a change.
+  Preview never publishes a change. If polling observes a different parent or
+  child head, both decision controls stay disabled until a fresh preview.
+- **Accept or reject (#2052):** confirm the run ID, target workspace and
+  revision, and saved output revision shown in the dialog. Accept promotes the
+  saved output through the daemon's normal promotion checks, which also refuse
+  unsaved edits. Reject records one durable owner decision without changing
+  either workspace or the original. It blocks promotion of that exact output,
+  not other revisions, and does not undo an earlier promotion. Dismissing the
+  confirmation does neither. Check the timeline or CLI before retrying an
+  unknown outcome. The CLI equivalents are `raosd accept PRIVATE_DIR RUNID
+  TARGET_REV OUTPUT_REV` and `raosd reject PRIVATE_DIR RUNID TARGET_REV
+  OUTPUT_REV` with the owner key on stdin.
 
 The browser is not given the daemon key, filesystem paths, a generic request
-relay or private audit records. The only mutation is a same-origin, authenticated
-POST to request cancellation through the daemon's existing owner API. Workspaces and events
-come from the existing authenticated Unix interface. The HTTP page source has
+relay or private audit records. Only cancellation, acceptance and rejection
+use same-origin, authenticated POSTs to the daemon's owner API. Workspaces and
+events come from its authenticated Unix interface. The HTTP page source has
 no sample data; Node tests use explicitly synthetic event records. This is a
 trusted local console, not a defense against same-UID code, a compromised
 browser, or sustained local connection flooding.
@@ -65,7 +76,8 @@ python3 -B workbench/console/live.py
 HTTP tests use the real daemon with disposable workspaces. The live test also
 builds and runs the bounded edit worker; it matches run, checkpoint and child
 publication IDs with the CLI, checks owner cancellation and its audited outcome,
-and verifies that preview remains pinned across live changes and restart.
+verifies that preview remains pinned across live changes and restart, and checks
+stale and unauthorized decisions, promotion and persistent exact-output rejection.
 The original source is unchanged. Node tests cover display
 projection (including synthetic verification) and the refresh deadline. These
 tests do not drive a browser.
