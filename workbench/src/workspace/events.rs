@@ -304,7 +304,7 @@ impl Journal {
 
     pub(super) fn deny(&self, op: &str, target: Option<&str>, result: &str) -> io::Result<()> {
         let owner = (result != "unauthenticated").then_some("owner");
-        self.audit_denial(owner, op, target, owner, result)
+        self.audit_denial(owner, op, target, owner, None, result)
     }
 
     pub(super) fn policy(
@@ -314,9 +314,10 @@ impl Journal {
         subject: &str,
         grant: &str,
         until: u128,
+        tool: &str,
     ) -> io::Result<()> {
         let row = format!(
-            "private request_id={} time_ms={} subject=owner op={op} target={wid} recipient={subject} grant={grant} until_ms={until} kind=decision result=allowed\n",
+            "private request_id={} time_ms={} subject=owner op={op} target={wid} recipient={subject} grant={grant} tool={tool} until_ms={until} kind=decision result=allowed\n",
             fresh_id()?,
             now()?
         );
@@ -329,13 +330,15 @@ impl Journal {
         op: &str,
         target: Option<&str>,
         grant: Option<&str>,
+        edit: Option<crate::execution::Edit>,
         result: &str,
     ) -> io::Result<()> {
         let subject = subject.map_or(String::new(), |id| format!(" subject={id}"));
         let target = target.map_or(String::new(), |id| format!(" target={id}"));
         let grant = grant.map_or(String::new(), |id| format!(" grant={id}"));
+        let tool = edit.map_or(String::new(), |edit| format!(" tool={}", edit.tool()));
         let row = format!(
-            "private request_id={} time_ms={}{subject} op={op}{target}{grant} kind=decision result={result}\n",
+            "private request_id={} time_ms={}{subject} op={op}{target}{grant}{tool} kind=decision result={result}\n",
             fresh_id()?,
             now()?
         );

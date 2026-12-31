@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub(in crate::workspace) struct Candidate<'a> {
+    parent: &'a State,
     plan: &'a Plan,
     pending: import::Pending<'a>,
     output: String,
@@ -24,6 +25,7 @@ impl Plan {
         }
         let pending = history::matches(&source, image)?.ok_or_else(corrupt)?;
         let candidate = Candidate {
+            parent: &parent,
             plan: self,
             pending,
             output: fresh_id()?,
@@ -59,16 +61,21 @@ impl Candidate<'_> {
     ) -> io::Result<()> {
         // Fresh inodes materialized by the bounded checkpoint decoder only.
         let state = State::read(stage.into(), id, head, name, &["branch", head])?;
-        let mut note = OpenOptions::new()
+        let mut target = OpenOptions::new()
             .write(true)
             .truncate(true)
-            .open(stage.join("tree/note"))?;
-        note.write_all(self.bytes)?;
-        note.sync_all()?;
+            .open(stage.join("tree").join(self.plan.edit.target()))?;
+        target.write_all(self.bytes)?;
+        target.sync_all()?;
         let history = stage.join("history");
         import::private_dir(&history)?;
         let source = state.source()?;
-        history::capture(&source, &state, &history, &self.output, 1)?;
+        let (row, pins) = history::capture(&source, &state, &history, &self.output, 1)?;
+        let (before, _) =
+            history::image(self.parent, &self.plan.checkpoint)?.ok_or_else(corrupt)?;
+        let after = history::body(stage, &self.output, &row)?;
+        history::diff::checked_edit(before, after, self.plan.edit)?;
+        pins.check()?;
         File::open(history)?.sync_all()
     }
 }

@@ -95,8 +95,9 @@ def inventory(rows):
 
 
 def run_preview(rows, run):
-    # The only approved job produces a single path-status change, not file bytes.
-    if rows[1:] not in (['M note'], ['M note', 'review rejected']):
+    # Each approved profile produces one fixed path-status change, never file bytes.
+    if (len(rows) < 2 or rows[1] not in ('M note', 'M src/main.rs')
+            or rows[2:] not in ([], ['review rejected'])):
         raise Unavailable()
     names = ('parent', 'checkpoint', 'child', 'output', 'target', 'source_head',
              'parent_head', 'child_head')

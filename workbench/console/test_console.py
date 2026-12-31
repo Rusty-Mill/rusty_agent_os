@@ -11,6 +11,23 @@ import threading
 import unittest
 
 
+class PreviewTest(unittest.TestCase):
+    def test_only_known_single_file_changes_with_optional_rejection(self):
+        import serve
+        run = 'a' * 32
+        header = f'preview {run}' + (' ' + 'b' * 32) * 8
+        for change in ('M note', 'M src/main.rs'):
+            preview = serve.run_preview([header, change], run)
+            self.assertEqual(preview['changes'], [change])
+            self.assertNotIn('rejected', preview)
+            self.assertEqual(serve.run_preview([header, change, 'review rejected'], run),
+                             dict(preview, rejected=True))
+        for rows in ([], ['M src/lib.rs'], ['A src/main.rs'], ['M note', 'M src/main.rs'],
+                     ['M src/main.rs', 'review accepted']):
+            with self.assertRaises(serve.Unavailable):
+                serve.run_preview([header, *rows], run)
+
+
 class ConsoleTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

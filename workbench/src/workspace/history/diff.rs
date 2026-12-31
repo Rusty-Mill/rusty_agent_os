@@ -171,10 +171,13 @@ pub(in crate::workspace) fn equal(a: impl Read, b: impl Read) -> io::Result<bool
     Ok(decode(a, &mut objects)?.1 == decode(b, &mut objects)?.1)
 }
 
-pub(in crate::workspace) fn note(input: impl Read) -> io::Result<Vec<u8>> {
+pub(in crate::workspace) fn input(
+    input: impl Read,
+    edit: crate::execution::Edit,
+) -> io::Result<Vec<u8>> {
     let mut objects = Objects::new();
     let (tree, _) = decode(input, &mut objects)?;
-    let entry = tree.get("note").ok_or_else(corrupt)?;
+    let entry = tree.get(edit.target()).ok_or_else(corrupt)?;
     objects
         .into_iter()
         .find_map(|((mode, value), id)| match value {
@@ -182,6 +185,35 @@ pub(in crate::workspace) fn note(input: impl Read) -> io::Result<Vec<u8>> {
             _ => None,
         })
         .ok_or_else(corrupt)
+}
+
+// A matching path alone does not establish that the authorized edit was made.
+pub(in crate::workspace) fn checked_edit(
+    a: impl Read,
+    b: impl Read,
+    edit: crate::execution::Edit,
+) -> io::Result<String> {
+    fn bounded(image: impl Read, max: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        image.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(corrupt());
+        }
+        Ok(bytes)
+    }
+    let before = bounded(a, 1 << 20)?;
+    let after = bounded(b, before.len() as u64 + edit.replacement().len() as u64)?;
+    let diff = compare(before.as_slice(), after.as_slice())?;
+    if diff != format!("M {}\nok\n", edit.target()) {
+        return Err(corrupt());
+    }
+    let bytes = input(before.as_slice(), edit)?;
+    let span = edit.span(&bytes).ok_or_else(corrupt)?;
+    let expected = [&bytes[..span.start], edit.replacement(), &bytes[span.end..]].concat();
+    if input(after.as_slice(), edit)? != expected {
+        return Err(corrupt());
+    }
+    Ok(diff)
 }
 
 pub(in crate::workspace) fn compare(a: impl Read, b: impl Read) -> io::Result<String> {

@@ -3,6 +3,7 @@ use std::io;
 
 #[derive(Clone)]
 pub(crate) struct Published {
+    pub edit: crate::execution::Edit,
     pub parent: String,
     pub checkpoint: String,
     pub child: String,
@@ -35,6 +36,8 @@ impl Log {
                 return Err(corrupt());
             }
             run.published = Some(Published {
+                edit: crate::execution::Edit::parse(field(&run.binding, "tool=")?)
+                    .ok_or_else(corrupt)?,
                 parent: run.workspace.clone(),
                 checkpoint: field(row, "checkpoint=")?.into(),
                 child: field(row, "workspace=")?.into(),

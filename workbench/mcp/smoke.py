@@ -47,7 +47,8 @@ async def wait(client, rid, expected):
         await asyncio.sleep(.025)
 
 
-async def exercise(binary, root, key, revoke):
+async def exercise(binary, root, key, revoke=None, *, profile='edit-note'):
+    change = {'edit-note': 'M note', 'edit-usage': 'M src/main.rs'}[profile]
     server = StdioServerParameters(command=sys.executable,
         args=['-I', '-S', str(ADAPTER), str(binary), str(root), str(key)])
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
@@ -55,14 +56,17 @@ async def exercise(binary, root, key, revoke):
         tools = (await client.list_tools()).tools
         check({t.name for t in tools} == TOOLS, 'unexpected tools')
         scope = await call(client, 'scope', {})
-        match = re.fullmatch(f'scope {ID} {ID} edit-note\n', scope)
+        match = re.fullmatch(f'scope {ID} {ID} {profile}\n', scope)
         check(match, 'unexpected grant')
         workspace, head = match.groups()
         launch = dict(workspace=workspace, head=head, wall_ms=5000)
         await call(client, 'run', {**launch, 'tool': 'other'}, denied=True)
+        await call(client, 'run', {**launch, 'path': 'src/main.rs'}, denied=True)
         # A well-formed but ungranted target must be denied by the daemon itself.
         other = '0' * 32 if workspace != '0' * 32 else '1' * 32
         await call(client, 'run', {**launch, 'workspace': other}, denied=True)
+        stale = '0' * 32 if head != '0' * 32 else '1' * 32
+        await call(client, 'run', {**launch, 'head': stale}, denied=True)
         rid = await start(client, launch)
         await wait(client, rid, 'completed')
         args = {'run_id': rid}
@@ -71,11 +75,13 @@ async def exercise(binary, root, key, revoke):
                                 capture_output=True, timeout=5)
         check(direct.returncode == 0 and direct.stdout == result.encode(), 'CLI result mismatch')
         # The input snapshot is a new checkpoint, not the head used for admission.
-        match = re.fullmatch(f'result {rid} {workspace} {ID} {ID} {ID}\nM note\n', result)
+        match = re.fullmatch(f'result {rid} {workspace} {ID} {ID} {ID}\n{re.escape(change)}\n', result)
         check(match, 'missing checkpoint, child or diff')
         checkpoint, child, output = match.groups()
         check(child != workspace and checkpoint != output, 'not a separate candidate')
         print(f'completed {rid}; MCP result matches CLI', flush=True)
+        if revoke is None:
+            return rid, workspace, checkpoint, child, output
 
         cancelled = await start(client, launch)
         await wait(client, cancelled, 'running')

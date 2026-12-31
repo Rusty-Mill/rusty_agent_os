@@ -126,7 +126,126 @@ class Service(unittest.TestCase):
         for secret in [key, second, self.key]:
             self.assertNotIn(secret.strip(), audit)
 
-    def edit_fixture(self):
+    def test_usage_grant_is_separate(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        note = self.ok("grant", wid, "60").encode()
+        self.agent(note, "grant-usage", wid, "60", denied=True)
+        self.assertNotEqual(self.command("grant-usage", wid, "60").returncode, 0)
+        self.assertEqual(self.agent(note, "scope"), f"scope {wid} {head} edit-note\n")
+        self.ok("revoke", wid)
+        for ttl in ["0", "3601", "-1", "+1"]:
+            self.assertNotEqual(self.command("grant-usage", wid, ttl).returncode, 0)
+        usage = self.ok("grant-usage", wid, "60").encode()
+        self.agent(note, "scope", denied=True)
+        self.assertEqual(self.agent(usage, "scope"), f"scope {wid} {head} edit-usage\n")
+        self.assertNotEqual(self.command("grant", wid, "60").returncode, 0)
+        self.ok("revoke", wid)
+        self.agent(usage, "scope", denied=True)
+        audit = (self.root / "events.log").read_bytes()
+        self.assertTrue(any(b"op=grant-usage " in line and b"tool=edit-usage " in line
+                            for line in audit.splitlines()))
+
+    def test_usage_denies_bad_preimages_without_note_fallback(self):
+        self.install_worker()
+        source = self.sample()
+        (source / "note").write_bytes(b"not a fallback")
+        anchor = b"usage: raosd serve|status|stop|list PRIVATE_DIR"
+        cases = [b"missing", anchor * 2, rb"Rusty Agent OS Workbench\n" + anchor,
+                 b"\xff" + anchor, anchor + bytes(1 << 20)]
+        import shutil
+        for i, bad in enumerate(cases):
+            fixture = shutil.copytree(source, source.parent / str(i))
+            (fixture / "src/main.rs").write_bytes(bad)
+        self.start()
+        for i in range(len(cases)):
+            _, wid, head, _ = self.ok("create", str(i)).split()
+            key = self.ok("grant-usage", wid, "60").encode()
+            self.assertEqual(self.request(key + f"run {wid} {head} 5000".encode()),
+                             b"enforcement_unavailable\n")
+            self.assertEqual(self.ok("history", wid), "")
+            self.assertFalse(any("run" in row for row in self.events(wid)))
+        audit = (self.root / "events.log").read_bytes().splitlines()
+        self.assertEqual(sum(b"op=start " in row and b"tool=edit-usage " in row
+                             and b"result=enforcement_unavailable" in row for row in audit), len(cases))
+
+    def test_usage_review_checks_bytes_not_only_path(self):
+        self.install_worker()
+        source = self.sample()
+        anchor = b"usage: raosd serve|status|stop|list PRIVATE_DIR"
+        (source / "src/main.rs").write_bytes(anchor)
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        key = self.ok("grant-usage", wid, "60").encode()
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "completed")
+        _, _, _, _, child, output = self.ok("result", run).splitlines()[0].split()
+        root = self.root / "workspaces" / child
+        image = root / "history" / output
+        image.chmod(0o600)
+        for path in (image, root / "tree/src/main.rs"):
+            path.write_bytes(path.read_bytes().replace(b"Rusty Agent", b"Wrong Agent"))
+        image.chmod(0o400)
+        for args in [("preview", run), ("result", run), ("accept", run, head, output)]:
+            self.assertNotEqual(self.command(*args).returncode, 0, args)
+        self.assertEqual((root.parent / wid / "tree/src/main.rs").read_bytes(), anchor)
+
+    def test_usage_review_on_workbench_source(self):
+        import shutil
+        self.install_worker()
+        source = self.sample()
+        package = Path(__file__).resolve().parent
+        shutil.copytree(package / "src", source / "src", dirs_exist_ok=True)
+        original = (source / "src/main.rs").read_bytes()
+        anchor = b"usage: raosd serve|status|stop|list PRIVATE_DIR"
+        expected = original.replace(anchor, rb"Rusty Agent OS Workbench\n" + anchor)
+        self.assertNotEqual(original, expected)
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        note = self.ok("grant", wid, "60").encode()
+        self.agent(note, "run", wid, head, "5000", denied=True)
+        self.ok("revoke", wid)
+        key = self.ok("grant-usage", wid, "60").encode()
+        self.agent(key, "run", wid, head, "5000", "src/main.rs", denied=True)
+        self.assertEqual(self.ok("history", wid), "")
+        run = self.agent(key, "run", wid, head, "5000").split()[1]
+        self.wait_run(run, "running")
+        self.agent(key, "cancel", run)
+        self.wait_run(run, "cancelled")
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        tree = self.root / "workspaces"
+        target = tree / wid / "tree/src/main.rs"
+        for decision in ["reject", "accept"]:
+            run = self.agent(key, "run", wid, head, "5000").split()[1]
+            self.wait_run(run, "completed")
+            result = self.agent(key, "result", run).splitlines()
+            self.assertEqual(result[1:], ["M src/main.rs"])
+            _, rid, parent, checkpoint, child, output = result[0].split()
+            self.assertEqual((rid, parent), (run, wid))
+            self.assertIn(checkpoint, self.ok("history", wid))
+            self.assertIn(output, self.ok("history", child))
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual((tree / child / "tree/src/main.rs").read_bytes(), expected)
+            rows = [r for r in self.events(wid) if r.get("run") == run]
+            self.assertEqual(rows[0]["tool"], "edit-usage")
+            self.agent(key, "preview", run, denied=True)
+            self.agent(key, decision, run, head, output, denied=True)
+            self.assertIn(b"stale_revision", self.command(decision, run, head, checkpoint).stderr)
+            self.assertEqual(self.ok("preview", run).splitlines()[1:], ["M src/main.rs"])
+            self.ok(decision, run, head, output)
+            if decision == "reject":
+                self.assertNotEqual(self.command("accept", run, head, output).returncode, 0)
+                self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(target.read_bytes(), expected)
+        self.assertEqual((source / "src/main.rs").read_bytes(), original)
+        self.assertEqual(self.request(key + f"run {wid} {head} 5000".encode()), b"stale_revision\n")
+        self.ok("stop")
+        old.wait(timeout=5)
+        self.start()
+        self.assertEqual(self.ok("result", run).splitlines(), result)
+
+    def install_worker(self):
         install = self.root / "bin"
         install.mkdir(mode=0o700)
         import shutil
@@ -134,6 +253,9 @@ class Service(unittest.TestCase):
         worker = Path(__file__).parent / "src/execution/worker.rs"
         subprocess.run(["rustc", "--edition=2024", "-O", "-Cpanic=abort", worker,
                         "-o", install / "raos-edit"], check=True, timeout=30)
+
+    def edit_fixture(self):
+        self.install_worker()
         original = self.sample() / "note"
         original.write_bytes(b"private input\n")
         original.chmod(0o600)

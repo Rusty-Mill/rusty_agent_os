@@ -106,14 +106,20 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
 
 // Reserve only small, eligible images for automated edits. Retain the
 // original pins until the checkpoint rename so the budget cannot drift.
-pub(super) fn preflight(source: &import::Source) -> io::Result<import::Pending<'_>> {
+pub(super) fn preflight(
+    source: &import::Source,
+    edit: crate::execution::Edit,
+) -> io::Result<import::Pending<'_>> {
     let mut encoder = Encoder {
         out: Vec::new(),
         lengths: Vec::new(),
         remaining: PATH_BUDGET,
     };
     let pending = source.walk(&mut encoder)?;
-    if encoder.out.len() > 1 << 20 || !crate::execution::fits(&diff::note(encoder.out.as_slice())?)
+    if encoder.out.len() > 1 << 20
+        || edit
+            .span(&diff::input(encoder.out.as_slice(), edit)?)
+            .is_none()
     {
         return Err(corrupt());
     }

@@ -3,6 +3,8 @@
 import asyncio
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import unittest
 
@@ -11,14 +13,66 @@ import smoke
 # Reuse the daemon acceptance suite's disposable installation and cleanup.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import test_service
+from console import serve
 
 
 class Live(test_service.Service):
-    def test_stdio(self):
-        server, workspace, head, agent, source = self.edit_fixture()
+    def agent_file(self, agent):
         key = self.root / 'agent.key'
         with os.fdopen(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as f:
             f.write(agent)
+        return key
+
+    def check_console(self, run, parent, head, checkpoint, child, output, tool, change):
+        rows = serve.service(self.socket, self.key, f'events {parent} 0')
+        page = serve.timeline(rows, parent, 0)
+        events = [row for row in page['events'] if row.get('run') == run]
+        expected = [row for row in self.events(parent) if row.get('run') == run]
+        self.assertEqual(events, [{k: v for k, v in row.items() if k in serve.EVENT_FIELDS}
+                                  for row in expected])
+        self.assertEqual(events[0]['tool'], tool)
+        self.assertEqual(events[-1]['output_revision'], output)
+        rows = serve.service(self.socket, self.key, f'preview {run}')
+        preview = serve.run_preview(rows, run)
+        self.assertEqual((preview['parent'], preview['target'], preview['checkpoint'],
+                          preview['child'], preview['output'], preview['changes']),
+                         (parent, head, checkpoint, child, output, [change]))
+
+    def test_usage(self):
+        package = Path(test_service.__file__).resolve().parent
+        install = self.root / 'bin'
+        install.mkdir(mode=0o700)
+        self.binary = Path(shutil.copy(self.binary, install))
+        subprocess.run(['rustc', '--edition=2024', '-O', '-Cpanic=abort',
+                        package / 'src/execution/worker.rs', '-o', install / 'raos-edit'],
+                       check=True, timeout=30)
+        approved = self.root / 'approved'
+        approved.mkdir(mode=0o700)
+        source = shutil.copytree(package, approved / 'wb', symlinks=True,
+                                 ignore=shutil.ignore_patterns('target', '__pycache__'))
+        source.chmod(0o700)
+        original = (source / 'src/main.rs').read_bytes()
+        usage = b'usage: raosd serve|status|stop|list PRIVATE_DIR'
+        self.assertEqual(original.count(usage), 1)
+        server = self.start()
+        _, wid, head, _ = self.ok('create', 'wb').split()
+        key = self.agent_file(self.ok('grant-usage', wid, '60').encode())
+        ids = asyncio.run(smoke.exercise(self.binary, self.root, key, profile='edit-usage'))
+        run, parent, checkpoint, child, output = ids
+        self.assertEqual(parent, wid)
+        self.check_console(run, parent, head, checkpoint, child, output,
+                           'edit-usage', 'M src/main.rs')
+        trees = self.root / 'workspaces'
+        self.assertEqual((source / 'src/main.rs').read_bytes(), original)
+        self.assertEqual((trees / wid / 'tree/src/main.rs').read_bytes(), original)
+        self.assertEqual((trees / child / 'tree/src/main.rs').read_bytes(),
+                         original.replace(usage, rb'Rusty Agent OS Workbench\n' + usage))
+        self.ok('stop')
+        server.wait(timeout=5)
+
+    def test_stdio(self):
+        server, workspace, head, agent, source = self.edit_fixture()
+        key = self.agent_file(agent)
 
         def revoke():
             self.ok('revoke', workspace)
@@ -27,6 +81,7 @@ class Live(test_service.Service):
         ids = asyncio.run(smoke.exercise(self.binary, self.root, key, revoke))
         run, parent, checkpoint, child, output, cancelled, expired, revoked = ids
         self.assertEqual(parent, workspace)
+        self.check_console(run, parent, head, checkpoint, child, output, 'edit-note', 'M note')
         self.wait_run(revoked, 'denied')
         self.agent(agent, 'scope', denied=True)
         self.assertIn(checkpoint, self.ok('history', parent).split())
@@ -70,4 +125,4 @@ class Live(test_service.Service):
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest='Live.test_stdio', verbosity=2)
+    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage'], verbosity=2)

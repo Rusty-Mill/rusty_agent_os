@@ -34,10 +34,57 @@ pub(crate) enum Outcome {
 }
 
 mod profile;
-use profile::{MAX_BYTES, SUFFIX};
+use profile::{MAX_BYTES, SUFFIX, USAGE};
 
-pub(crate) fn fits(input: &[u8]) -> bool {
-    input.len() <= MAX_BYTES - SUFFIX.len()
+#[derive(Clone, Copy)]
+pub(crate) enum Edit {
+    Note,
+    Usage,
+}
+impl Edit {
+    pub fn tool(self) -> &'static str {
+        match self {
+            Self::Note => "edit-note",
+            Self::Usage => "edit-usage",
+        }
+    }
+    pub fn parse(tool: &str) -> Option<Self> {
+        [Self::Note, Self::Usage]
+            .into_iter()
+            .find(|edit| edit.tool() == tool)
+    }
+    pub fn target(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Usage => "src/main.rs",
+        }
+    }
+    pub fn replacement(self) -> &'static [u8] {
+        match self {
+            Self::Note => SUFFIX,
+            Self::Usage => USAGE,
+        }
+    }
+    // Source stays in the supervisor. Only the fixed replacement span needs
+    // a write-only worker projection; keep the same 4 KiB file limit.
+    pub fn span(self, input: &[u8]) -> Option<std::ops::Range<usize>> {
+        match self {
+            Self::Note => {
+                (input.len() <= MAX_BYTES - SUFFIX.len()).then_some(input.len()..input.len())
+            }
+            Self::Usage => {
+                const ANCHOR: &str = "usage: raosd serve|status|stop|list PRIVATE_DIR";
+                if input.len() > 1 << 20 {
+                    return None;
+                }
+                let text = std::str::from_utf8(input).ok()?;
+                let mut hits = text.match_indices(ANCHOR);
+                let (start, _) = hits.next()?;
+                (hits.next().is_none() && !text.contains("Rusty Agent OS Workbench"))
+                    .then_some(start..start + ANCHOR.len())
+            }
+        }
+    }
 }
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -56,7 +103,7 @@ unsafe extern "C" {
 
 // A one-file revision projection. Never open a path from a request, even
 // beneath a trusted root. Pre-size and seal before handing out write access.
-fn copy(input: &[u8]) -> io::Result<(File, File)> {
+fn copy(input: &[u8], size: usize) -> io::Result<(File, File)> {
     // SAFETY: constant C string, MFD_CLOEXEC | MFD_ALLOW_SEALING. A successful
     // call returns a new owned descriptor, transferred to File exactly once.
     let fd = unsafe { memfd_create(c"note".as_ptr(), 3) };
@@ -65,7 +112,7 @@ fn copy(input: &[u8]) -> io::Result<(File, File)> {
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
     file.write_all(input)?;
-    file.write_all(&[0; SUFFIX.len()])?;
+    file.set_len((input.len() + size) as u64)?;
     const SEALS: i32 = 1 | 2 | 4; // SEAL | SHRINK | GROW
     // SAFETY: fcntl on a live descriptor, F_ADD_SEALS followed by F_GET_SEALS.
     if unsafe { fcntl(fd, 1033, SEALS) != 0 || fcntl(fd, 1034) != SEALS } {
@@ -153,7 +200,7 @@ fn nonblocking(child: &Worker) -> io::Result<()> {
     Ok(())
 }
 
-/// Execute a previously authorized plan on one copied `note` value. The
+/// Execute a previously authorized plan on one copied value. The
 /// caller owns admission, protected host headroom, live checks and publication;
 /// `Edited` alone is not run success. See docs/workbench/execution.md.
 pub(crate) fn execute(
@@ -180,9 +227,13 @@ fn execute_in(
     wall: Duration,
     mut check: impl FnMut(Phase) -> Option<Stop>,
 ) -> Outcome {
-    if tool != "edit-note"
-        || target != "note"
-        || !fits(input)
+    let Some(edit) = Edit::parse(tool) else {
+        return Outcome::Denied;
+    };
+    let Some(span) = edit.span(input) else {
+        return Outcome::Denied;
+    };
+    if target != edit.target()
         || !(Duration::from_millis(1)..=Duration::from_secs(5)).contains(&wall)
     {
         return Outcome::Denied;
@@ -203,14 +254,32 @@ fn execute_in(
         Err(TryLockError::WouldBlock) => return Outcome::Busy,
         _ => return Outcome::Unavailable,
     };
-    let result = supervise(install, input, wall, &mut check);
+    let (prefix, dispatch) = match edit {
+        Edit::Note => (input, b'G'),
+        Edit::Usage => (&[][..], b'U'),
+    };
+    let result = supervise(
+        install,
+        prefix,
+        edit.replacement(),
+        dispatch,
+        wall,
+        &mut check,
+    );
     *slot = result == Outcome::Unknown;
-    result
+    match (edit, result) {
+        (Edit::Usage, Outcome::Edited(bytes)) => {
+            Outcome::Edited([&input[..span.start], &bytes, &input[span.end..]].concat())
+        }
+        (_, result) => result,
+    }
 }
 
 fn supervise(
     install: &Path,
     input: &[u8],
+    replacement: &[u8],
+    dispatch: u8,
     wall: Duration,
     check: &mut impl FnMut(Phase) -> Option<Stop>,
 ) -> Outcome {
@@ -228,7 +297,7 @@ fn supervise(
         Some(cause) => return Outcome::Stopped(cause),
         None => (),
     }
-    let Ok((mut file, output)) = copy(input) else {
+    let Ok((mut file, output)) = copy(input, replacement.len()) else {
         return Outcome::Unavailable;
     };
     let Ok(mut worker) = spawn(install, output) else {
@@ -251,7 +320,14 @@ fn supervise(
             return worker.stop(Outcome::Stopped(cause));
         }
         if phase == Phase::Ready {
-            if worker.0.stdin.take().unwrap().write_all(b"G").is_err() {
+            if worker
+                .0
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&[dispatch])
+                .is_err()
+            {
                 return worker.stop(Outcome::Unavailable);
             }
             phase = Phase::Running;
@@ -273,7 +349,7 @@ fn supervise(
             .take(MAX_BYTES as u64)
             .read_to_end(&mut result)
             .is_err()
-        || result.strip_suffix(SUFFIX) != Some(input)
+        || result.strip_suffix(replacement) != Some(input)
     {
         return Outcome::Failed;
     }

@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 pub(super) struct Plan {
+    pub edit: execution::Edit,
     pub id: String,
     pub wid: String,
     pub head: String,
@@ -61,7 +62,7 @@ impl Plan {
         None
     }
     fn supervise(&self, events: &Journal, input: &[u8], wall: Duration) -> Outcome {
-        execution::execute("edit-note", "note", input, wall, |phase| {
+        execution::execute(self.edit.tool(), self.edit.target(), input, wall, |phase| {
             if events.ready().is_err() || !capacity() {
                 return Some(Stop::ControlLost);
             }
@@ -165,8 +166,9 @@ impl Active {
         if base != state.head {
             return Err(corrupt());
         }
-        let input = history::diff::note(body)?;
+        let input = history::diff::input(body, g.edit)?;
         let plan = Arc::new(Plan {
+            edit: g.edit,
             id: id.into(),
             wid: state.id.clone(),
             head: base,
@@ -243,7 +245,7 @@ pub(super) fn start(
         return Err(corrupt());
     }
     let source = state.source()?;
-    let pins = history::preflight(&source)?;
+    let pins = history::preflight(&source, g.edit)?;
     if !g.live() {
         return Err(corrupt());
     }
@@ -254,7 +256,7 @@ pub(super) fn start(
         run: &id,
         subject: &g.subject,
         grant: &g.id,
-        tool: "edit-note",
+        tool: g.edit.tool(),
         revision: &state.head,
         wall_ms: ms,
         cancel: &cancel,
