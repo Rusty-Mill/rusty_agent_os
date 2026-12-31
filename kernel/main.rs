@@ -2,6 +2,13 @@
 #![no_main]
 
 mod memory;
+#[cfg(worker)]
+mod profile;
+
+#[cfg(worker)]
+extern "C" {
+    fn launch_task(profile: u64) -> !;
+}
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -66,6 +73,13 @@ unsafe extern "C" fn kernel_main(entries: *const memory::Entry, count: usize) ->
     serial(b"raos: rust64 memory ok\n");
     #[cfg(panic_fixture)]
     panic!("boot fixture");
-    #[cfg(not(panic_fixture))]
+    #[cfg(worker)]
+    {
+        // Enable and clear UART FIFOs before the first request.
+        write(2, 7);
+        // SAFETY: the worker loader mapped the task and reserved its stacks.
+        unsafe { launch_task(profile::argument()) }
+    }
+    #[cfg(not(any(worker, panic_fixture)))]
     halt()
 }

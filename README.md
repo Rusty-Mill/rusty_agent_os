@@ -89,8 +89,17 @@ prove live Linux enforcement or a guest boot.
 
 For a real [freestanding serial boot](docs/k0.md#boot-the-freestanding-kernel-2046),
 use disposable x86-64 Linux with Rust (`x86_64-unknown-none`), GNU binutils,
-xorriso, QEMU and SeaBIOS. `python3 -B tests/boot.py "$(mktemp -d)/boots"`
-builds and checks both images. The userspace Worker gate must still fail.
+xorriso, QEMU and SeaBIOS. From the repository root:
+
+```sh
+out=$(mktemp -d)
+python3 -B tests/worker.py "$out/worker"  # build, gate and check ring-3 serial IPC
+python3 -B tests/boot.py "$out/boots"     # pre-userspace and panic regressions
+```
+
+The default ISO runs one Rust supervisor. Two offline boots must report
+`Worker executions=0`; an invalid profile must report only recovery after
+an error. The two pre-userspace fixtures must still fail the Worker gate.
 
 | Start here | Question |
 | --- | --- |
