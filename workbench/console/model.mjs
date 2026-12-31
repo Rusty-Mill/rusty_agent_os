@@ -64,7 +64,7 @@ export function visibleTimeline(data, run) {
 
 export function usageProof(preview) {
   const proof = preview.independent;
-  if (!proof || preview.rejected || preview.parent_head !== preview.target ||
+  if (!proof || preview.added !== undefined || preview.rejected || preview.parent_head !== preview.target ||
       preview.child_head !== preview.source_head || preview.changes.length !== 1 ||
       preview.changes[0] !== 'M src/main.rs') return null;
   const c = proof.checks;

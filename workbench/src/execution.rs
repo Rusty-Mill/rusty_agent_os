@@ -37,40 +37,96 @@ mod profile;
 use profile::{MAX_BYTES, SUFFIX, USAGE};
 
 #[derive(Clone, Copy)]
+pub(crate) struct Comment([u8; 48]);
+impl Comment {
+    pub fn parse(text: &str) -> Option<Self> {
+        let body = text.strip_suffix('.')?;
+        if text.len() > 48
+            || !body.starts_with(|c: char| c.is_ascii_uppercase())
+            || !body.contains(' ')
+            || !body
+                .split(' ')
+                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return None;
+        }
+        let mut bytes = [0; 48];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Some(Self(bytes))
+    }
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap().trim_end_matches('\0')
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Edit {
     Note,
     Usage,
+    Comment(Option<Comment>),
 }
 impl Edit {
     pub fn tool(self) -> &'static str {
         match self {
             Self::Note => "edit-note",
             Self::Usage => "edit-usage",
+            Self::Comment(_) => "edit-comment",
         }
     }
     pub fn parse(tool: &str) -> Option<Self> {
-        [Self::Note, Self::Usage]
+        [Self::Note, Self::Usage, Self::Comment(None)]
             .into_iter()
             .find(|edit| edit.tool() == tool)
+    }
+    pub fn bind(self, text: Option<&str>) -> Option<Self> {
+        match (self, text) {
+            (Self::Comment(None), Some(value)) => Some(Self::Comment(Some(Comment::parse(value)?))),
+            (Self::Note | Self::Usage, None) => Some(self),
+            _ => None,
+        }
+    }
+    pub fn comment(self) -> Option<Comment> {
+        match self {
+            Self::Comment(value) => value,
+            _ => None,
+        }
     }
     pub fn target(self) -> &'static str {
         match self {
             Self::Note => "note",
-            Self::Usage => "src/main.rs",
+            Self::Usage | Self::Comment(_) => "src/main.rs",
         }
     }
-    pub fn replacement(self) -> &'static [u8] {
+    pub fn replacement(self) -> Vec<u8> {
         match self {
-            Self::Note => SUFFIX,
-            Self::Usage => USAGE,
+            Self::Note => SUFFIX.to_vec(),
+            Self::Usage => USAGE.to_vec(),
+            Self::Comment(Some(comment)) => {
+                format!("// Workbench: {}\n", comment.text()).into_bytes()
+            }
+            Self::Comment(None) => Vec::new(),
         }
     }
-    // Source stays in the supervisor. Only the fixed replacement span needs
+    // Source stays in the supervisor. Only the bounded replacement span needs
     // a write-only worker projection; keep the same 4 KiB file limit.
     pub fn span(self, input: &[u8]) -> Option<std::ops::Range<usize>> {
         match self {
             Self::Note => {
                 (input.len() <= MAX_BYTES - SUFFIX.len()).then_some(input.len()..input.len())
+            }
+            Self::Comment(None) => None,
+            Self::Comment(Some(_)) => {
+                // A literal match alone could be inside a raw string, macro or block comment.
+                // Pin the entire trusted source, never parse or compile supplied Rust.
+                let source = include_str!("main.rs");
+                if input != source.as_bytes()
+                    || source.contains("// Workbench:")
+                    || source.matches("fn main()").count() != 1
+                {
+                    return None;
+                }
+                let start = source.find("\nfn main() -> ExitCode {\n")? + 1;
+                Some(start..start)
             }
             Self::Usage => {
                 const ANCHOR: &str = "usage: raosd serve|status|stop|list PRIVATE_DIR";
@@ -204,7 +260,7 @@ fn nonblocking(child: &Worker) -> io::Result<()> {
 /// caller owns admission, protected host headroom, live checks and publication;
 /// `Edited` alone is not run success. See docs/workbench/execution.md.
 pub(crate) fn execute(
-    tool: &str,
+    edit: Edit,
     target: &str,
     input: &[u8],
     wall: Duration,
@@ -216,20 +272,32 @@ pub(crate) fn execute(
     let Some(install) = exe.parent() else {
         return Outcome::Unavailable;
     };
-    execute_in(install, tool, target, input, wall, check)
+    execute_edit(install, edit, target, input, wall, check)
 }
 
+#[cfg(test)]
 fn execute_in(
     install: &Path,
     tool: &str,
     target: &str,
     input: &[u8],
     wall: Duration,
-    mut check: impl FnMut(Phase) -> Option<Stop>,
+    check: impl FnMut(Phase) -> Option<Stop>,
 ) -> Outcome {
     let Some(edit) = Edit::parse(tool) else {
         return Outcome::Denied;
     };
+    execute_edit(install, edit, target, input, wall, check)
+}
+
+fn execute_edit(
+    install: &Path,
+    edit: Edit,
+    target: &str,
+    input: &[u8],
+    wall: Duration,
+    mut check: impl FnMut(Phase) -> Option<Stop>,
+) -> Outcome {
     let Some(span) = edit.span(input) else {
         return Outcome::Denied;
     };
@@ -257,18 +325,19 @@ fn execute_in(
     let (prefix, dispatch) = match edit {
         Edit::Note => (input, b'G'),
         Edit::Usage => (&[][..], b'U'),
+        Edit::Comment(_) => (&[][..], b'C'),
     };
     let result = supervise(
         install,
         prefix,
-        edit.replacement(),
+        &edit.replacement(),
         dispatch,
         wall,
         &mut check,
     );
     *slot = result == Outcome::Unknown;
     match (edit, result) {
-        (Edit::Usage, Outcome::Edited(bytes)) => {
+        (Edit::Usage | Edit::Comment(_), Outcome::Edited(bytes)) => {
             Outcome::Edited([&input[..span.start], &bytes, &input[span.end..]].concat())
         }
         (_, result) => result,
@@ -320,14 +389,11 @@ fn supervise(
             return worker.stop(Outcome::Stopped(cause));
         }
         if phase == Phase::Ready {
-            if worker
-                .0
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&[dispatch])
-                .is_err()
-            {
+            let mut message = vec![dispatch];
+            if dispatch == b'C' {
+                message.extend_from_slice(replacement);
+            }
+            if worker.0.stdin.take().unwrap().write_all(&message).is_err() {
                 return worker.stop(Outcome::Unavailable);
             }
             phase = Phase::Running;

@@ -209,7 +209,12 @@ pub(in crate::workspace) fn checked_edit(
     }
     let bytes = input(before.as_slice(), edit)?;
     let span = edit.span(&bytes).ok_or_else(corrupt)?;
-    let expected = [&bytes[..span.start], edit.replacement(), &bytes[span.end..]].concat();
+    let expected = [
+        &bytes[..span.start],
+        &edit.replacement(),
+        &bytes[span.end..],
+    ]
+    .concat();
     if input(after.as_slice(), edit)? != expected {
         return Err(corrupt());
     }

@@ -17,19 +17,32 @@ fn bounded(text: &str, max: u64) -> bool {
         && text.parse::<u64>().is_ok_and(|v| (1..=max).contains(&v))
 }
 pub(super) fn valid(command: &str) -> bool {
-    match command.split(' ').collect::<Vec<_>>().as_slice() {
-        ["grant" | "grant-usage", id, ttl] => valid_id(id) && bounded(ttl, 3600),
+    match command.splitn(5, ' ').collect::<Vec<_>>().as_slice() {
+        ["grant" | "grant-usage" | "grant-comment", id, ttl] => valid_id(id) && bounded(ttl, 3600),
         [
             "revoke" | "status-run" | "result" | "preview" | "cancel",
             id,
         ] => valid_id(id),
-        ["run", wid, head, wall] => valid_id(wid) && valid_id(head) && bounded(wall, 5000),
+        ["run", wid, head, wall, rest @ ..] => {
+            valid_id(wid)
+                && valid_id(head)
+                && bounded(wall, 5000)
+                && rest
+                    .first()
+                    .is_none_or(|text| crate::execution::Comment::parse(text).is_some())
+        }
         ["accept" | "reject", run, target, output] => {
             [run, target, output].into_iter().all(|id| valid_id(id))
         }
         ["scope"] => true,
         _ => false,
     }
+}
+
+#[derive(Clone, Copy)]
+struct Authorized<'a> {
+    grant: &'a Grant,
+    edit: Edit,
 }
 
 struct Grant {
@@ -89,13 +102,13 @@ impl Controller {
             }
             return Ok(store.request(data));
         }
-        match command.split(' ').collect::<Vec<_>>().as_slice() {
+        match command.splitn(5, ' ').collect::<Vec<_>>().as_slice() {
             ["accept", run, target, output] => self.accept(store, run, target, output),
             ["reject", run, target, output] => self.reject(store, run, target, output),
             [op @ ("status-run" | "result" | "preview" | "cancel"), id] => Ok(self
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
-            [op @ ("grant" | "grant-usage"), wid, ttl] => {
+            [op @ ("grant" | "grant-usage" | "grant-comment"), wid, ttl] => {
                 if store.state(wid).is_err() {
                     return Ok(store.denied(op, None, "forbidden"));
                 }
@@ -113,10 +126,10 @@ impl Controller {
                 }
                 let ttl = Duration::from_secs(ttl.parse().map_err(|_| corrupt())?);
                 let grant = Grant {
-                    edit: if *op == "grant-usage" {
-                        Edit::Usage
-                    } else {
-                        Edit::Note
+                    edit: match *op {
+                        "grant-comment" => Edit::Comment(None),
+                        "grant-usage" => Edit::Usage,
+                        _ => Edit::Note,
                     },
                     remaining: std::cell::Cell::new(8),
                     subject: fresh_id()?,
@@ -168,7 +181,7 @@ impl Controller {
             Ok(format!("{reason}\n"))
         };
         if g.live() && valid(cmd) {
-            match cmd.split(' ').collect::<Vec<_>>().as_slice() {
+            match cmd.splitn(5, ' ').collect::<Vec<_>>().as_slice() {
                 ["scope"] => {
                     let state = store.state(wid)?;
                     if g.live() {
@@ -189,7 +202,10 @@ impl Controller {
                 }
                 ["preview", _] => return deny("preview", "forbidden"),
                 [op @ ("accept" | "reject"), ..] => return deny(op, "forbidden"),
-                ["run", target, head, ms] if *target == wid => {
+                ["run", target, head, ms, rest @ ..] if *target == wid => {
+                    let Some(edit) = g.edit.bind(rest.first().copied()) else {
+                        return deny("start", "forbidden");
+                    };
                     let state = store.state(wid)?;
                     if !state.known_head(head) {
                         return deny("start", "forbidden");
@@ -211,7 +227,7 @@ impl Controller {
                         &mut self.quarantine,
                         store,
                         &state,
-                        g,
+                        Authorized { grant: g, edit },
                         ms.parse().map_err(|_| corrupt())?,
                     )
                     .or_else(|error| {
@@ -340,9 +356,17 @@ impl Controller {
         );
         Ok(Some(if op == "preview" {
             let paths = diff.strip_suffix("ok\n").ok_or_else(corrupt)?;
+            let added = if p.edit.comment().is_some() {
+                format!(
+                    "+{}",
+                    String::from_utf8(p.edit.replacement()).map_err(|_| corrupt())?
+                )
+            } else {
+                String::new()
+            };
             let review = if p.rejected { "review rejected\n" } else { "" };
             format!(
-                "preview {binding} {target} {output_head} {} {}\n{paths}{review}ok\n",
+                "preview {binding} {target} {output_head} {} {}\n{paths}{added}{review}ok\n",
                 parent.head, child.head
             )
         } else {

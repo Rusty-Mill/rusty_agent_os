@@ -126,6 +126,96 @@ class Service(unittest.TestCase):
         for secret in [key, second, self.key]:
             self.assertNotIn(secret.strip(), audit)
 
+    def test_comment_requires_exact_unmarked_main(self):
+        import shutil
+        self.install_worker()
+        source = self.sample()
+        original = (Path(__file__).parent / "src/main.rs").read_bytes()
+        cases = [b"", original + b"fn main() {}\n", b"// Workbench: Prior edit.\n" + original,
+                 b"/*\n" + original + b"*/", b"\xff" + original, original + bytes(1 << 20)]
+        for i, bad in enumerate(cases):
+            fixture = shutil.copytree(source, source.parent / str(i))
+            (fixture / "src/main.rs").write_bytes(bad)
+        self.start()
+        for i in range(len(cases)):
+            _, wid, head, _ = self.ok("create", str(i)).split()
+            key = self.ok("grant-comment", wid, "60").encode()
+            self.agent(key, "run", wid, head, "5000", "Handles requests.", denied=True)
+            self.assertEqual(self.ok("history", wid), "")
+            self.assertFalse(any("run" in row for row in self.events(wid)))
+        audit = (self.root / "events.log").read_bytes().splitlines()
+        for op in [b"op=grant-comment ", b"op=start "]:
+            self.assertEqual(sum(op in row and b"tool=edit-comment " in row for row in audit), len(cases))
+
+    def test_comment_review(self):
+        self.install_worker()
+        source = self.sample() / "src/main.rs"
+        original = (Path(__file__).parent / "src/main.rs").read_bytes()
+        source.write_bytes(original)
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        text = "Handles command line requests."
+        line = "// Workbench: " + text
+        expected = original.replace(b"fn main()", line.encode() + b"\nfn main()")
+        for op in ["grant", "grant-usage"]:
+            key = self.ok(op, wid, "60").encode()
+            self.assertEqual(self.request(key + f"run {wid} {head} 5000 {text}".encode()), b"forbidden\n")
+            self.ok("revoke", wid)
+        key = self.ok("grant-comment", wid, "60").encode()
+        self.assertEqual(self.agent(key, "scope"), f"scope {wid} {head} edit-comment\n")
+        self.assertNotEqual(self.command("grant-usage", wid, "60").returncode, 0)
+        self.agent(key, "grant-comment", wid, "60", denied=True)
+        prefix = key + f"run {wid} {head} 5000".encode()
+        self.assertEqual(self.request(prefix), b"forbidden\n")
+        for bad in ["", "A " + "a" * 46 + ".", "Bad\nline.", "Bad\rline.", "Bad\x00line.",
+                    "Bad\tline.", "Bad é.", "Bad  line.", "/// docs", "//! docs", "#[allow]",
+                    "rustfmt: skip", "// Workbench: Test.", "fn main() {}", "src/main.rs", "<script>"]:
+            self.assertEqual(self.request(prefix + b" " + bad.encode()), b"forbidden\n")
+        self.assertEqual(self.ok("history", wid), "")
+        run = self.agent(key, "run", wid, head, "5000", "A " + "a" * 45 + ".").split()[1]
+        self.wait_run(run, "running")
+        self.agent(key, "cancel", run)
+        self.wait_run(run, "cancelled")
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        tree = self.root / "workspaces"
+        parent = tree / wid / "tree/src/main.rs"
+        for decision in ["reject", "accept"]:
+            run = self.agent(key, "run", wid, head, "5000", text).split()[1]
+            self.wait_run(run, "completed")
+            result = self.agent(key, "result", run).splitlines()
+            _, _, _, _, child, output = result[0].split()
+            self.assertEqual(result[1:], ["M src/main.rs"])
+            self.assertEqual((tree / child / "tree/src/main.rs").read_bytes(), expected)
+            self.assertEqual(parent.read_bytes(), original)
+            self.agent(key, decision, run, head, output, denied=True)
+            self.agent(key, "preview", run, denied=True)
+            self.assertEqual(self.ok("preview", run).splitlines()[1:], ["M src/main.rs", "+" + line])
+            if decision == "accept":
+                self.ok("stop")
+                server.wait(timeout=5)
+                self.start()
+                self.assertEqual(self.ok("preview", run).splitlines()[-1], "+" + line)
+                root = tree / child
+                image = root / "history" / output
+                image.chmod(0o600)
+                paths = [image, root / "tree/src/main.rs"]
+                for path in paths:
+                    path.write_bytes(path.read_bytes().replace(b"Handles command", b"Ignores command"))
+                image.chmod(0o400)
+                for args in [("preview", run), ("result", run), ("accept", run, head, output)]:
+                    self.assertNotEqual(self.command(*args).returncode, 0)
+                self.assertEqual(parent.read_bytes(), original)
+                image.chmod(0o600)
+                for path in paths:
+                    path.write_bytes(path.read_bytes().replace(b"Ignores command", b"Handles command"))
+                image.chmod(0o400)
+            self.ok(decision, run, head, output)
+            if decision == "reject":
+                self.assertNotEqual(self.command("accept", run, head, output).returncode, 0)
+                self.assertEqual(parent.read_bytes(), original)
+        self.assertEqual(parent.read_bytes(), expected)
+        self.assertEqual(source.read_bytes(), original)
+
     def test_usage_grant_is_separate(self):
         self.sample()
         self.start()

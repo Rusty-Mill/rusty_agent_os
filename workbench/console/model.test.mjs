@@ -20,7 +20,7 @@ test('external usage proof is separate from events and only for a current previe
       before_matches: true, after_matches: true}}};
   assert.match(usageProof(preview), /cargo test.*exit 0/);
   for (const change of [{parent_head: other}, {child_head: wid}, {rejected: true},
-    {changes: ['M note']}, {independent: undefined}]) {
+    {changes: ['M note']}, {added: '// Workbench: Handles commands.'}, {independent: undefined}]) {
     assert.equal(usageProof({...preview, ...change}), null);
   }
 });

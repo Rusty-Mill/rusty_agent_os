@@ -35,8 +35,12 @@ impl Log {
             {
                 return Err(corrupt());
             }
+            let comment = field(&run.binding, "comment=")
+                .ok()
+                .map(|s| s.replace('_', " "));
             run.published = Some(Published {
                 edit: crate::execution::Edit::parse(field(&run.binding, "tool=")?)
+                    .and_then(|edit| edit.bind(comment.as_deref()))
                     .ok_or_else(corrupt)?,
                 parent: run.workspace.clone(),
                 checkpoint: field(row, "checkpoint=")?.into(),
