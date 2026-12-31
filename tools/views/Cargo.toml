@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "raos-view"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rusty_fuse = { path = "../mill/crates/libs/storage/rusty_fuse/crates/rusty_fuse" }
+rusty_fuse_linux = { path = "../mill/crates/libs/storage/rusty_fuse/crates/rusty_fuse_linux" }
+rusty_fuse_passthrough = { path = "../mill/crates/libs/storage/rusty_fuse/crates/rusty_fuse_passthrough" }
+rusty_libc = { path = "../mill/crates/foundation/rusty_libc", features = ["std"] }
