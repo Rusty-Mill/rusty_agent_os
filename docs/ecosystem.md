@@ -4,6 +4,17 @@
 
 **Proposed integrations, not dependencies.** Rust code is not necessarily freestanding. Before adopting a crate, check its target, transitive dependencies, allocator, threads, OS calls, licensing and failure behavior. Classify it as reusable, requiring a port, host-only or a design reference. No portability test has been performed here.
 
+## Workbench MCP migration
+
+[D25](decisions/README.md#d25--evaluate-the-rusty-ecosystem-before-building-a-replacement) sets the reuse rule. Evaluate `rusty_mcp_server` and `rusty_mcp_proto` from `rusty_mill` revision `26a742a7268dc87f8b8abb0f7a96df31846cca10` for the Linux stdio adapter, not the kernel. Keep HTTP and federation out of this path. The reference is `workbench/mcp/adapter.py`; a patch-submission inbox is a separate interface and grants no execution rights.
+
+An isolated Linux probe with reduced manifests negotiated `2025-11-25`, listed and invoked one read-only tool and denied an unknown tool. It did not exercise daemon grants or establish reproducible packaging. Before replacing the adapter:
+
+1. Build a clean offline package from pinned dependencies and prove it starts without the development checkout.
+2. Preserve the current 65,536-byte frame limit, duplicate-key rejection including escaped names, strict fields and serialized dispatch. Upstream defaults are not equivalent: see `rusty_mcp_server/src/stdio.rs` and `rusty_json/src/parser.rs`.
+3. Compare discovery, allowed and denied calls for every grant, status, results, cancellation, expiry, revocation and restart against the same daemon using a real SDK. Confirm equivalent evidence and no owner fallback.
+4. Exercise the packaged adapter with an external agent. Independently review the change and demonstrate rollback without changing grants or reissuing a run.
+
 ## Workbench workstreams
 
 | Stream | Candidate to evaluate | Decision test |

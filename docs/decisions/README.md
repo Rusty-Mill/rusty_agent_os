@@ -116,6 +116,14 @@ Model B: trust the host administrator, host kernel and Workbench enforcement ser
 
 Model A (trusted workloads) cannot protect the supervisor while agents develop its successor. Model C (multiple mutually isolated owners) requires separate tenancy guarantees and is deferred. This decision defines the required boundary; it does not certify a Linux runtime.
 
+### D25 · Evaluate the Rusty ecosystem before building a replacement
+
+For a new capability, check [existing Rusty components](../ecosystem.md) first. Record the candidate and revision, the contract it would replace, and the smallest test that proves it works on the intended target. Prefer reuse when the component meets that contract. If it falls short, record the gap and choose a narrow adapter, an upstream change or a local implementation. A Linux build does not qualify a component for the native kernel.
+
+This avoids maintaining duplicate protocol and runtime code without making every ecosystem component a mandatory dependency. Neither a shared name nor a successful build justifies weakening isolation, offline builds, rollback or owner control. Workbench retains authority over grants, execution and promotion.
+
+Start with Rusty MCP for Workbench stdio. Keep the existing adapter active while the Rust implementation is opt-in. Switch only after the [migration checks](../ecosystem.md#workbench-mcp-migration) pass. Protocol compatibility alone is not approval to deploy.
+
 ## Proposed and open
 
 - **Proposed:** the [reuse candidates](../ecosystem.md), wiring diagrams and [milestone order](../roadmap.md). No dependency is approved merely by appearing here.
