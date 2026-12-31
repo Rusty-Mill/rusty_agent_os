@@ -102,6 +102,7 @@ fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
                         | b"promote"
                         | b"run"
                         | b"accept"
+                        | b"reject"
                 )
             )
         {
@@ -153,7 +154,7 @@ fn run() -> io::Result<()> {
              raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV or \
              raosd grant PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
              raosd run PRIVATE_DIR ID HEAD WALL_MS or raosd status-run|cancel|result|preview PRIVATE_DIR RUNID or \
-             raosd accept PRIVATE_DIR RUNID TARGET_REV OUTPUT_REV",
+             raosd accept|reject PRIVATE_DIR RUNID TARGET_REV OUTPUT_REV",
         )
     };
     let op = args.next().ok_or_else(usage)?;
@@ -167,7 +168,7 @@ fn run() -> io::Result<()> {
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
             | "diff" | "branch" | "evidence" | "restore" | "promote" | "events" | "grant"
             | "revoke" | "scope" | "run" | "status-run" | "result" | "preview" | "cancel"
-            | "accept"),
+            | "accept" | "reject"),
         ) => {
             let mut command = cmd.to_owned();
             for arg in args {
@@ -201,7 +202,7 @@ fn run() -> io::Result<()> {
                 (
                     "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
                     | "evidence" | "restore" | "promote" | "events" | "grant" | "revoke" | "scope"
-                    | "run" | "status-run" | "result" | "preview" | "cancel" | "accept",
+                    | "run" | "status-run" | "result" | "preview" | "cancel" | "accept" | "reject",
                     response,
                 ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);
@@ -219,6 +220,9 @@ fn run() -> io::Result<()> {
                 }
                 ("snapshot", "commit_unknown\n") => Err(io::Error::other(
                     "commit_unknown: check history before retrying",
+                )),
+                ("reject", "commit_unknown\n") => Err(io::Error::other(
+                    "commit_unknown: check events before retrying",
                 )),
                 ("status", "running\n") | ("stop", "stopping\n") => {
                     print!("{reply}");

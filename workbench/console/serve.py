@@ -96,14 +96,17 @@ def inventory(rows):
 
 def run_preview(rows, run):
     # The only approved job produces a single path-status change, not file bytes.
-    if len(rows) != 2 or rows[1] != 'M note':
+    if rows[1:] not in (['M note'], ['M note', 'review rejected']):
         raise Unavailable()
     names = ('parent', 'checkpoint', 'child', 'output', 'target', 'source_head',
              'parent_head', 'child_head')
     match = re.fullmatch(f'preview {run}' + f' ({ID})' * len(names), rows[0])
     if not match:
         raise Unavailable()
-    return dict(zip(names, match.groups()), run=run, changes=rows[1:])
+    result = dict(zip(names, match.groups()), run=run, changes=rows[1:2])
+    if len(rows) == 3:
+        result['rejected'] = True
+    return result
 
 
 def timeline(rows, wid, after):
@@ -123,7 +126,7 @@ def timeline(rows, wid, after):
             fields[key] = value
         if (fields.get('workspace') != wid or fields.get('seq') != str(seq)
                 or not {'time_ms', 'request_id', 'subject', 'grant', 'op', 'kind', 'result'} <= fields.keys()
-                or fields['kind'] not in {'publication', 'decision', 'lifecycle', 'exit', 'output', 'verification'}
+                or fields['kind'] not in {'publication', 'decision', 'lifecycle', 'exit', 'output', 'verification', 'review'}
                 or (fields['kind'] == 'decision' and fields['result'] != 'accepted')
                 or any(key in fields and not re.fullmatch(ID, fields[key]) for key in ('run', 'review_run'))):
             raise Unavailable()
@@ -219,8 +222,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(403, {'error': 'forbidden'})
             return
         route = re.fullmatch(rf'/api/runs/({ID})/cancel', self.path)
-        accept = re.fullmatch(rf'/api/runs/({ID})/accept/({ID})/({ID})', self.path)
-        if not (route or accept):
+        review = re.fullmatch(rf'/api/runs/({ID})/(accept|reject)/({ID})/({ID})', self.path)
+        if not (route or review):
             self.send_error(405)
             return
         if not self.authorized(require_origin=True):
@@ -229,14 +232,19 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(400, {'error': 'invalid_request'})
             return
         try:
-            if accept:
-                run, target, output = accept.groups()
-                rows = service(self.server.socket_path, self.server.owner_key, f'accept {run} {target} {output}')
-                workspaces = inventory(rows)['workspaces']
-                if len(workspaces) != 1 or workspaces[0]['head'] == target:
-                    raise Unavailable()
-                value = {'run': run, 'state': 'accepted', 'parent': workspaces[0]['id'],
-                         'head': workspaces[0]['head']}
+            if review:
+                run, decision, target, output = review.groups()
+                rows = service(self.server.socket_path, self.server.owner_key, f'{decision} {run} {target} {output}')
+                if decision == 'reject':
+                    if rows != [f'review {run} rejected']:
+                        raise Unavailable()
+                    value = {'run': run, 'state': 'rejected'}
+                else:
+                    workspaces = inventory(rows)['workspaces']
+                    if len(workspaces) != 1 or workspaces[0]['head'] == target:
+                        raise Unavailable()
+                    value = {'run': run, 'state': 'accepted', 'parent': workspaces[0]['id'],
+                             'head': workspaces[0]['head']}
             else:
                 run = route[1]
                 rows = service(self.server.socket_path, self.server.owner_key, f'cancel {run}')

@@ -11,7 +11,7 @@ let data = newData(null);
 let timer;
 let request;
 const cancellations = new Map();
-const acceptRequests = new Map();
+const decisionRequests = new Map();
 let previewRequest;
 let watchedHeads;
 
@@ -19,9 +19,9 @@ function checkPreviewHeads() {
   if (!watchedHeads || !inventory.some(w => watchedHeads.has(w.id) && watchedHeads.get(w.id) !== w.head)) return;
   // Latch the warning; polling must never replace or revalidate a preview.
   watchedHeads = null;
-  const accept = $('accept-run');
-  if (accept) accept.disabled = true;
-  $('review-details').querySelector('p').textContent =
+  const panel = $('review-details');
+  panel.querySelectorAll('button').forEach(button => { button.disabled = true; });
+  panel.querySelector('p').textContent =
     'Stale: a different workspace head was observed. This does not check live edits.';
 }
 
@@ -227,8 +227,8 @@ function lock(message, focus = false) {
   cancelRefresh();
   for (const action of cancellations.values()) action.controller.abort();
   cancellations.clear();
-  for (const controller of acceptRequests.values()) controller.abort();
-  acceptRequests.clear();
+  for (const controller of decisionRequests.values()) controller.abort();
+  decisionRequests.clear();
   clearPreview();
   $('run-action').textContent = '';
   session = null;
@@ -334,47 +334,52 @@ $('login').addEventListener('submit', event => {
 });
 $('lock').addEventListener('click', () => lock('Locked. Enter your browser code to reconnect.', true));
 
-function acceptanceButton(preview) {
-  const button = el('button', 'Accept and promote saved result');
+function decisionButton(preview, decision) {
+  const accepting = decision === 'accept';
+  const button = el('button', accepting ? 'Accept and promote saved result' : 'Reject saved result');
   button.type = 'button';
-  button.id = 'accept-run';
+  button.id = `${decision}-run`;
   const {run, parent, target, output} = preview;
   button.addEventListener('click', async () => {
-    if (!session || $('console').hidden || !button.isConnected || selectedRun !== run ||
-        data.workspace !== parent || acceptRequests.has(run)) return;
-    if (!confirm(`Accept run ${run}?\nPromote saved output ${output}\n` +
-        `to workspace ${parent} at target revision ${target}?`)) return;
+    if (!session || $('console').hidden || button.disabled || !button.isConnected || selectedRun !== run ||
+        data.workspace !== parent || decisionRequests.has(run)) return;
+    const binding = `run ${run}, saved output ${output}\nWorkspace ${parent}, target revision ${target}.`;
+    if (!confirm(accepting ? `Accept and promote ${binding}` : `Reject ${binding}\nNo workspace will be changed.`)) return;
     const token = session;
     const controller = new AbortController();
-    acceptRequests.set(run, controller);
-    button.disabled = true;
+    decisionRequests.set(run, controller);
+    button.parentElement.querySelectorAll('button').forEach(item => { item.disabled = true; });
     $('preview-run').disabled = true;
     $('review-status').textContent = 'Submitting this exact saved result…';
     let message;
     try {
       const result = await withDeadline(controller, 12000, signal =>
-        get(`/api/runs/${run}/accept/${target}/${output}`, token, signal, 'POST'));
-      if (acceptRequests.get(run) !== controller) return;
-      if (result.run !== run || result.state !== 'accepted' || result.parent !== parent ||
-          !/^[a-f0-9]{32}$/.test(result.head) || result.head === target) throw new Error('unavailable');
+        get(`/api/runs/${run}/${decision}/${target}/${output}`, token, signal, 'POST'));
+      if (decisionRequests.get(run) !== controller) return;
+      if (result.run !== run || result.state !== (accepting ? 'accepted' : 'rejected') ||
+          (accepting && (result.parent !== parent || !/^[a-f0-9]{32}$/.test(result.head) ||
+            result.head === target))) throw new Error('unavailable');
       if (button.isConnected) {
         watchedHeads = null;
-        $('review-details').querySelector('p').textContent = 'This preview shows the saved result before promotion.';
+        $('review-details').querySelector('p').textContent = accepting
+          ? 'This preview shows the saved result before promotion.'
+          : 'This exact saved result was rejected.';
       }
-      message = `Accepted. Parent workspace now has revision ${result.head}.`;
+      message = accepting ? `Accepted. Promoted as parent revision ${result.head}.`
+        : 'Rejected. No workspace changed.';
     } catch (error) {
-      if (acceptRequests.get(run) !== controller) return;
+      if (decisionRequests.get(run) !== controller) return;
       if (error.message === 'unauthenticated') {
         lock('Browser authentication denied.', true);
         return;
       }
       message = {
-        stale_revision: 'Acceptance refused: the result or workspace is stale. Open a fresh preview.',
-        forbidden: 'Acceptance denied.',
-        busy: 'Workbench is busy; nothing was promoted. Open a fresh preview when idle.',
-      }[error.message] ?? 'Acceptance outcome unknown. Check the timeline or CLI before retrying.';
+        stale_revision: 'Decision refused: the result or workspace is stale. Open a fresh preview.',
+        forbidden: 'Decision denied.',
+        busy: 'Workbench is busy; no decision was applied. Open a fresh preview when idle.',
+      }[error.message] ?? 'Decision outcome unknown. Check the timeline or CLI before retrying.';
     } finally {
-      if (acceptRequests.get(run) === controller) acceptRequests.delete(run);
+      if (decisionRequests.get(run) === controller) decisionRequests.delete(run);
     }
     if (session === token && selectedRun === run && data.workspace === parent) {
       $('preview-run').disabled = false;
@@ -386,7 +391,7 @@ function acceptanceButton(preview) {
 
 $('preview-run').addEventListener('click', async () => {
   const run = visibleRuns(data).find(item => item.id === selectedRun);
-  if (!session || previewRequest || $('console').hidden || !canPreview(run) || acceptRequests.has(run.id)) return;
+  if (!session || previewRequest || $('console').hidden || !canPreview(run) || decisionRequests.has(run.id)) return;
   clearPreview();
   const controller = new AbortController();
   const parent = data.workspace;
@@ -416,14 +421,18 @@ $('preview-run').addEventListener('click', async () => {
       el('p', stale ? 'Stale: a workspace head differed when previewed.'
         : 'Workspace heads matched when previewed. This does not check live edits.'),
       el('h3', 'Changed paths'), changes);
-    if (!stale) panel.append(acceptanceButton(result));
-    panel.hidden = false;
-    $('review-status').textContent = 'Saved result loaded.';
-    if (!stale) {
+    if (result.rejected) {
+      panel.append(el('p', 'This exact saved result was previously rejected.'));
+    } else if (!stale) {
+      const actions = el('div');
+      actions.append(decisionButton(result, 'accept'), decisionButton(result, 'reject'));
+      panel.append(actions);
       panel.querySelector('p').setAttribute('role', 'status');
       watchedHeads = new Map([[result.parent, result.target], [result.child, result.source_head]]);
-      checkPreviewHeads();
     }
+    panel.hidden = false;
+    $('review-status').textContent = 'Saved result loaded.';
+    checkPreviewHeads();
   } catch (error) {
     if (previewRequest !== controller) return;
     if (error.message === 'unauthenticated') {

@@ -284,7 +284,10 @@ impl Store {
         rev: &str,
         review: Option<Review<'_>>,
     ) -> io::Result<String> {
-        if child == parent.id || self.workspaces.join(child).symlink_metadata().is_err() {
+        if child == parent.id
+            || self.workspaces.join(child).symlink_metadata().is_err()
+            || self.events.rejected_output(child, rev)?
+        {
             return Ok("forbidden\n".into());
         }
         let branch = self.state(child)?;
