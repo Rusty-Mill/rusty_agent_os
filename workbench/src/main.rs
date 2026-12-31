@@ -155,8 +155,8 @@ fn run() -> io::Result<()> {
              raosd create|inspect|history|evidence PRIVATE_DIR ID or raosd branch PRIVATE_DIR ID REV or \
              raosd events PRIVATE_DIR ID AFTER or raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
              raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV or \
-             raosd grant|grant-usage|grant-comment|grant-pair PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
-             raosd run PRIVATE_DIR ID HEAD WALL_MS [MAIN_TEXT [CONFIG_TEXT]] or raosd status-run|cancel|result|preview PRIVATE_DIR RUNID or \
+             raosd grant|grant-usage|grant-comment|grant-pair|grant-version PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
+             raosd run PRIVATE_DIR ID HEAD WALL_MS [FLAG | MAIN_TEXT [CONFIG_TEXT]] or raosd status-run|cancel|result|preview PRIVATE_DIR RUNID or \
              raosd accept|reject PRIVATE_DIR RUNID TARGET_REV OUTPUT_REV",
         )
     };
@@ -171,7 +171,8 @@ fn run() -> io::Result<()> {
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
             | "diff" | "branch" | "evidence" | "restore" | "promote" | "events" | "grant"
             | "revoke" | "scope" | "run" | "status-run" | "result" | "preview" | "cancel"
-            | "accept" | "reject" | "grant-usage" | "grant-comment" | "grant-pair"),
+            | "accept" | "reject" | "grant-usage" | "grant-comment" | "grant-pair"
+            | "grant-version"),
         ) => {
             let mut command = cmd.to_owned();
             for (index, arg) in args.enumerate() {
@@ -180,7 +181,9 @@ fn run() -> io::Result<()> {
                     || (arg.contains(' ') && !(cmd == "run" && index >= 3))
                     || (cmd == "run"
                         && index >= 3
-                        && (index > 4 || execution::Comment::parse(arg).is_none()))
+                        && (index > 4
+                            || (execution::Comment::parse(arg).is_none()
+                                && !(index == 3 && execution::Version::parse(arg).is_some()))))
                 {
                     return Err(usage());
                 }
@@ -211,7 +214,7 @@ fn run() -> io::Result<()> {
                     "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
                     | "evidence" | "restore" | "promote" | "events" | "grant" | "revoke" | "scope"
                     | "run" | "status-run" | "result" | "preview" | "cancel" | "accept" | "reject"
-                    | "grant-usage" | "grant-comment" | "grant-pair",
+                    | "grant-usage" | "grant-comment" | "grant-pair" | "grant-version",
                     response,
                 ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);

@@ -63,7 +63,27 @@ impl Comment {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum Version {
+    Long,
+    Short,
+}
+impl Version {
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Long, Self::Short]
+            .into_iter()
+            .find(|v| v.flag() == value)
+    }
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Long => "--version",
+            Self::Short => "-V",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Edit {
+    Version(Option<Version>),
     Note,
     Usage,
     Comment(Option<Comment>),
@@ -74,6 +94,7 @@ impl Edit {
         match self {
             Self::Note => "edit-note",
             Self::Usage => "edit-usage",
+            Self::Version(_) => "edit-version",
             Self::Comment(_) => "edit-comment",
             Self::Pair(_) => "edit-pair",
         }
@@ -84,12 +105,14 @@ impl Edit {
             Self::Usage,
             Self::Comment(None),
             Self::Pair(None),
+            Self::Version(None),
         ]
         .into_iter()
         .find(|edit| edit.tool() == tool)
     }
     pub fn bind(self, text: Option<&str>) -> Option<Self> {
         match (self, text) {
+            (Self::Version(None), Some(value)) => Some(Self::Version(Some(Version::parse(value)?))),
             (Self::Comment(None), Some(value)) => Some(Self::Comment(Some(Comment::parse(value)?))),
             (Self::Pair(None), Some(value)) => {
                 // A period is legal only at the end of a sentence.
@@ -100,6 +123,12 @@ impl Edit {
                 ))))
             }
             (Self::Note | Self::Usage, None) => Some(self),
+            _ => None,
+        }
+    }
+    pub fn version(self) -> Option<Version> {
+        match self {
+            Self::Version(version) => version,
             _ => None,
         }
     }
@@ -115,6 +144,7 @@ impl Edit {
         match self {
             Self::Note => vec![Change::Note],
             Self::Usage => vec![Change::Usage],
+            Self::Version(Some(v)) => vec![Change::Version(v)],
             Self::Comment(Some(main)) => vec![Change::Main(main)],
             Self::Pair(Some((main, config))) => vec![Change::Config(config), Change::Main(main)],
             _ => vec![],
@@ -124,6 +154,7 @@ impl Edit {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
+    Version(Version),
     Note,
     Usage,
     Main(Comment),
@@ -133,7 +164,7 @@ impl Change {
     pub fn target(self) -> &'static str {
         match self {
             Self::Note => "note",
-            Self::Usage | Self::Main(_) => "src/main.rs",
+            Self::Usage | Self::Main(_) | Self::Version(_) => "src/main.rs",
             Self::Config(_) => "src/config.rs",
         }
     }
@@ -141,6 +172,8 @@ impl Change {
         match self {
             Self::Note => SUFFIX.to_vec(),
             Self::Usage => USAGE.to_vec(),
+            Self::Version(Version::Long) => profile::VERSION_LONG.to_vec(),
+            Self::Version(Version::Short) => profile::VERSION_SHORT.to_vec(),
             Self::Main(comment) | Self::Config(comment) => comment.line().into_bytes(),
         }
     }
@@ -150,6 +183,15 @@ impl Change {
         match self {
             Self::Note => {
                 (input.len() <= MAX_BYTES - SUFFIX.len()).then_some(input.len()..input.len())
+            }
+            Self::Version(_) => {
+                const SOURCE: &str = include_str!("main.rs");
+                const ANCHOR: &str = "\n    let op = args.next().ok_or_else(usage)?;\n";
+                if input != SOURCE.as_bytes() || SOURCE.matches(ANCHOR).count() != 1 {
+                    return None;
+                }
+                let start = SOURCE.find(ANCHOR)? + ANCHOR.len();
+                Some(start..start)
             }
             Self::Main(_) | Self::Config(_) => {
                 // A literal anchor alone might be inside a raw string, macro or block comment.
@@ -377,6 +419,9 @@ fn execute_edit(
     let (prefix, dispatch) = match edit {
         Edit::Note => (inputs[0].as_slice(), b'G'),
         Edit::Usage => (&[][..], b'U'),
+        Edit::Version(Some(Version::Long)) => (&[][..], b'V'),
+        Edit::Version(Some(Version::Short)) => (&[][..], b'v'),
+        Edit::Version(None) => return Outcome::Denied,
         Edit::Comment(_) | Edit::Pair(_) => (&[][..], b'C'),
     };
     // One projection and one exact readback check, even for two spans.

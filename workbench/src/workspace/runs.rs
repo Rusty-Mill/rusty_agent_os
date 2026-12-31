@@ -19,7 +19,7 @@ fn bounded(text: &str, max: u64) -> bool {
 pub(super) fn valid(command: &str) -> bool {
     match command.splitn(5, ' ').collect::<Vec<_>>().as_slice() {
         [
-            "grant" | "grant-usage" | "grant-comment" | "grant-pair",
+            "grant" | "grant-usage" | "grant-comment" | "grant-pair" | "grant-version",
             id,
             ttl,
         ] => valid_id(id) && bounded(ttl, 3600),
@@ -34,6 +34,7 @@ pub(super) fn valid(command: &str) -> bool {
                 && rest.first().is_none_or(|text| {
                     Edit::Comment(None).bind(Some(text)).is_some()
                         || Edit::Pair(None).bind(Some(text)).is_some()
+                        || Edit::Version(None).bind(Some(text)).is_some()
                 })
         }
         ["accept" | "reject", run, target, output] => {
@@ -114,7 +115,7 @@ impl Controller {
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
             [
-                op @ ("grant" | "grant-usage" | "grant-comment" | "grant-pair"),
+                op @ ("grant" | "grant-usage" | "grant-comment" | "grant-pair" | "grant-version"),
                 wid,
                 ttl,
             ] => {
@@ -139,6 +140,7 @@ impl Controller {
                         "grant-comment" => Edit::Comment(None),
                         "grant-pair" => Edit::Pair(None),
                         "grant-usage" => Edit::Usage,
+                        "grant-version" => Edit::Version(None),
                         _ => Edit::Note,
                     },
                     remaining: std::cell::Cell::new(8),
@@ -367,6 +369,9 @@ impl Controller {
         Ok(Some(if op == "preview" {
             let paths = diff.strip_suffix("ok\n").ok_or_else(corrupt)?;
             let mut added = String::new();
+            if let Some(version) = p.edit.version() {
+                added = format!("version {}\n", version.flag());
+            }
             for comment in p.edit.comments().iter().rev() {
                 added.push('+');
                 added.push_str(&comment.line());

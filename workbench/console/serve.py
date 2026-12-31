@@ -123,6 +123,9 @@ def run_preview(rows, run):
     elif rows[1] == 'M src/main.rs' and tail and tail[0].startswith('+// Workbench: '):
         result['added'] = added_comment(tail[0])
         tail = tail[1:]
+    elif rows[1] == 'M src/main.rs' and tail and tail[0] in ('version --version', 'version -V'):
+        result['flag'] = tail[0].removeprefix('version ')
+        tail = tail[1:]
     if tail == ['review rejected']:
         result['rejected'] = True
     elif tail:

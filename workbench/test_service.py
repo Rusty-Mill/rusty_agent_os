@@ -224,6 +224,98 @@ class Service(unittest.TestCase):
             self.assertEqual((self.root / "workspaces" / wid / "tree" / path).read_bytes(),
                              (source / path).read_bytes())
 
+    def test_version_scope_and_cancel(self):
+        self.install_worker()
+        source = self.sample() / "src/main.rs"
+        original = (Path(__file__).parent / "src/main.rs").read_bytes()
+        source.write_bytes(original)
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        prefix = f"run {wid} {head} 5000".encode()
+        for grant in ["grant", "grant-usage", "grant-comment", "grant-pair"]:
+            key = self.ok(grant, wid, "60").encode()
+            for flag in [b" --version", b" -V"]:
+                self.assertEqual(self.request(key + prefix + flag), b"forbidden\n")
+            self.ok("revoke", wid)
+        key = self.ok("grant-version", wid, "60").encode()
+        self.agent(key, "grant-version", wid, "60", denied=True)
+        for suffix in [b"", b" ", b" -v", b" --Version", b" --version ", b"  -V", b" --version\n",
+                       b" -V\0", b" -V --version", b" Text here.", b" One line. Two lines.",
+                       b" --version Text here.", b' --version" {}']:
+            self.assertEqual(self.request(key + prefix + suffix), b"forbidden\n")
+        for args in [(), ("--version ",), ("-v",), ("--version", "-V"), ("-V", "Some text.")]:
+            self.agent(key, "run", wid, head, "5000", *args, denied=True)
+        path = self.root / "workspaces" / wid / "tree/src/main.rs"
+        path.write_bytes(original + b"\n")
+        self.agent(key, "run", wid, head, "5000", "-V", denied=True)
+        path.write_bytes(original)
+        self.assertEqual(self.ok("history", wid), "")
+        run = self.agent(key, "run", wid, head, "5000", "-V").split()[1]
+        self.wait_run(run, "running")
+        self.agent(key, "cancel", run)
+        self.wait_run(run, "cancelled")
+        self.assertEqual(len(self.ok("list").splitlines()), 1)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_version_review(self):
+        self.install_worker()
+        source = self.sample() / "src/main.rs"
+        original = (Path(__file__).parent / "src/main.rs").read_bytes()
+        source.write_bytes(original)
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        key = self.ok("grant-version", wid, "60").encode()
+        self.assertEqual(self.agent(key, "scope"), f"scope {wid} {head} edit-version\n")
+        tree = self.root / "workspaces"
+        parent = tree / wid / "tree/src/main.rs"
+        anchor = b"    let op = args.next().ok_or_else(usage)?;\n"
+        self.assertEqual(original.count(anchor), 1)
+        runs = []
+        for flag in ["--version", "-V"]:
+            self.assertNotEqual(subprocess.run([self.binary, flag], capture_output=True).returncode, 0)
+            patch = (f'    if op == "{flag}" && args.len() == 0 {{\n'
+                     '        println!("raosd {}", env!("CARGO_PKG_VERSION"));\n'
+                     '        return Ok(());\n    }\n').encode()
+            run = self.agent(key, "run", wid, head, "5000", flag).split()[1]
+            self.wait_run(run, "completed")
+            result = self.agent(key, "result", run).splitlines()
+            _, _, _, _, child, output = result[0].split()
+            self.assertEqual(result[1:], ["M src/main.rs"])
+            expected = original.replace(anchor, anchor + patch)
+            self.assertEqual((tree / child / "tree/src/main.rs").read_bytes(), expected)
+            self.assertEqual(parent.read_bytes(), original)
+            runs.append((run, child, output, flag, expected))
+        self.ok("reject", runs[0][0], head, runs[0][2])
+        self.ok("stop")
+        server.wait(timeout=5)
+        self.start()
+        for run, child, output, flag, expected in runs:
+            review = ["review rejected"] if flag == "--version" else []
+            self.assertEqual(self.ok("preview", run).splitlines()[1:],
+                             ["M src/main.rs", f"version {flag}"] + review)
+            self.assertNotEqual(self.command("promote", wid, child, output).returncode, 0)
+        # Matching live and saved copies still must implement the bound choice.
+        root = tree / child
+        image = root / "history" / output
+        live = root / "tree/src/main.rs"
+        saved = image.read_bytes()
+        image.chmod(0o600)
+        image.write_bytes(saved.replace(b'op == "-V"', b'op == "-v"'))
+        image.chmod(0o400)
+        live.write_bytes(expected.replace(b'op == "-V"', b'op == "-v"'))
+        for args in [("result", run), ("preview", run), ("accept", run, head, output)]:
+            self.assertNotEqual(self.command(*args).returncode, 0)
+        self.assertEqual(parent.read_bytes(), original)
+        image.chmod(0o600)
+        image.write_bytes(saved)
+        image.chmod(0o400)
+        live.write_bytes(expected)
+        self.ok("accept", run, head, output)
+        self.assertEqual(parent.read_bytes(), expected)
+        self.assertEqual(source.read_bytes(), original)
+        for op in ["accept", "reject"]:
+            self.assertIn(b"stale_revision", self.command(op, run, head, output).stderr)
+
     def test_pair_review(self):
         self.install_worker()
         source = self.sample()

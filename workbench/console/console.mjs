@@ -1,4 +1,4 @@
-import {applyPage, pairReview, usageProof, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
+import {applyPage, pairReview, usageProof, versionReview, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
 
 const $ = id => document.getElementById(id);
 const views = [...document.querySelectorAll('[data-view]')];
@@ -423,13 +423,16 @@ $('preview-run').addEventListener('click', async () => {
     })) fields.append(el('dt', label), el('dd', value));
     const changes = el('ul');
     for (const row of result.changes) changes.append(el('li', row));
+    const version = versionReview(result, run.tool);
     const stale = result.parent_head !== result.target || result.child_head !== result.source_head;
     panel.replaceChildren(el('h2', 'Saved result preview'), fields,
       el('p', stale ? 'Stale: a workspace head differed when previewed.'
         : 'Workspace heads matched when previewed. This does not check live edits.'),
       el('h3', 'Changed paths'), changes);
     const pair = pairReview(result);
-    if (pair) {
+    if (version) {
+      panel.append(el('h3', version.label), el('pre', version.code), el('p', version.status));
+    } else if (pair) {
       for (const [label, line] of pair.lines) panel.append(el('h3', label), el('pre', line));
       panel.append(el('p', 'One decision covers both files. No build or test evidence for these comments.'));
     } else if (result.added) {

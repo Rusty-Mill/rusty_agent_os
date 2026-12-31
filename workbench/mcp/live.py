@@ -39,12 +39,15 @@ class Live(test_service.Service):
                          (parent, head, checkpoint, child, output, list(changes)))
 
     def test_comment(self):
-        self.review_comments('edit-comment', 'grant-comment')
+        self.review_proposals('edit-comment', 'grant-comment')
 
     def test_pair(self):
-        self.review_comments('edit-pair', 'grant-pair')
+        self.review_proposals('edit-pair', 'grant-pair')
 
-    def review_comments(self, profile, grant):
+    def test_version(self):
+        self.review_proposals('edit-version', 'grant-version')
+
+    def review_proposals(self, profile, grant):
         import http.client
         import json
         import secrets
@@ -57,18 +60,23 @@ class Live(test_service.Service):
         source = shutil.copytree(package, approved / 'wb', symlinks=True,
                                  ignore=shutil.ignore_patterns('target', '__pycache__'))
         source.chmod(0o700)
-        additions = {'main': '// Workbench: Handles command line requests.'}
-        anchors = {'main': b'fn main()', 'config': b'pub fn validate_root('}
-        if profile == 'edit-pair':
-            additions['config'] = '// Workbench: Checks the workspace root.'
-        changes = [f'M src/{name}.rs' for name in sorted(additions)]
+        additions = {}
+        if profile == 'edit-version':
+            anchors = {'main': b'    let op = args.next().ok_or_else(usage)?;\n'}
+        else:
+            anchors = {'main': b'fn main()'}
+            additions['main'] = '// Workbench: Handles command line requests.'
+            if profile == 'edit-pair':
+                anchors['config'] = b'pub fn validate_root('
+                additions['config'] = '// Workbench: Checks the workspace root.'
+        changes = [f'M src/{name}.rs' for name in sorted(anchors)]
         originals, expected = {}, {}
-        for name, line in additions.items():
+        for name, anchor in anchors.items():
             path = f'src/{name}.rs'
             originals[path] = (source / path).read_bytes()
-            anchor = anchors[name]
             self.assertEqual(originals[path].count(anchor), 1)
-            expected[path] = originals[path].replace(anchor, line.encode() + b'\n' + anchor)
+            if name in additions:
+                expected[path] = originals[path].replace(anchor, additions[name].encode() + b'\n' + anchor)
         self.start()
         _, wid, head, _ = self.ok('create', 'wb').split()
         key = self.agent_file(self.ok(grant, wid, '60').encode())
@@ -90,13 +98,26 @@ class Live(test_service.Service):
 
             try:
                 for decision in ['reject', 'accept']:
-                    ids = asyncio.run(smoke.exercise(self.binary, self.root, key, profile=profile))
+                    flag = None
+                    if profile == 'edit-version':
+                        flag = '-V' if decision == 'reject' else '--version'
+                        insertion = (f'    if op == "{flag}" && args.len() == 0 {{\n'
+                                     '        println!("raosd {}", env!("CARGO_PKG_VERSION"));\n'
+                                     '        return Ok(());\n'
+                                     '    }\n').encode()
+                        anchor = anchors['main']
+                        expected['src/main.rs'] = originals['src/main.rs'].replace(anchor, anchor + insertion)
+                    ids = asyncio.run(smoke.exercise(self.binary, self.root, key, profile=profile, flag=flag))
                     run, parent, checkpoint, child, output = ids
                     preview = request('GET', 'preview')
                     self.assertNotIn('independent', preview)
                     self.assertEqual(parent, wid)
                     self.assertEqual(preview['changes'], changes)
-                    if profile == 'edit-pair':
+                    if profile == 'edit-version':
+                        self.assertEqual(preview['flag'], flag)
+                        self.assertNotIn('added', preview)
+                        self.assertNotIn('pair', preview)
+                    elif profile == 'edit-pair':
                         self.assertEqual(preview['pair'], additions)
                         self.assertNotIn('added', preview)
                     else:
@@ -206,4 +227,5 @@ class Live(test_service.Service):
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage', 'Live.test_comment', 'Live.test_pair'], verbosity=2)
+    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage', 'Live.test_comment',
+                               'Live.test_pair', 'Live.test_version'], verbosity=2)
