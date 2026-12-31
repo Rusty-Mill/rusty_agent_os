@@ -1,0 +1,16 @@
+[package]
+name = "raos-mcp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.upstream]
+rusty_mill = "26a742a7268dc87f8b8abb0f7a96df31846cca10"
+
+[dependencies]
+rusty_json = { path = "../mill/crates/foundation/rusty_json", default-features = false, features = ["std"] }
+rusty_libc = { path = "../mill/crates/foundation/rusty_libc" }
+rusty_mcp_proto = { path = "../mill/crates/libs/protocol/rusty_mcp_proto" }
+rusty_mcp_server = { path = "../mill/crates/libs/protocol/rusty_mcp_server" }
