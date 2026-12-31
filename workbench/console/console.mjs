@@ -11,6 +11,7 @@ let data = newData(null);
 let timer;
 let request;
 const cancellations = new Map();
+const acceptRequests = new Map();
 let previewRequest;
 
 function canCancel(run) {
@@ -165,7 +166,8 @@ function render() {
       const timestamp = Number.isNaN(time.getTime()) ? 'Time unavailable' : time.toISOString();
       item.append(el('strong', `#${row.seq} · ${row.op} · ${row.result}`),
         el('small', `${timestamp} · ${row.subject} · request ${row.request_id}`));
-      if (row.run || row.job_id) item.append(el('small', 'Run ' + (row.run ?? row.job_id)));
+      const linkedRun = row.run ?? row.job_id ?? row.review_run;
+      if (linkedRun) item.append(el('small', 'Run ' + linkedRun));
       if (row.kind === 'output') {
         item.append(el('small', `${row.stream}: ${row.bytes} bytes recorded · redacted${row.truncated === 'true' ? ' · truncated' : ''}`));
       }
@@ -213,6 +215,8 @@ function lock(message, focus = false) {
   cancelRefresh();
   for (const action of cancellations.values()) action.controller.abort();
   cancellations.clear();
+  for (const controller of acceptRequests.values()) controller.abort();
+  acceptRequests.clear();
   clearPreview();
   $('run-action').textContent = '';
   session = null;
@@ -316,9 +320,56 @@ $('login').addEventListener('submit', event => {
   refresh();
 });
 $('lock').addEventListener('click', () => lock('Locked. Enter your browser code to reconnect.', true));
+
+function acceptanceButton(preview) {
+  const button = el('button', 'Accept and promote saved result');
+  button.type = 'button';
+  button.id = 'accept-run';
+  const {run, parent, target, output} = preview;
+  button.addEventListener('click', async () => {
+    if (!session || $('console').hidden || !button.isConnected || selectedRun !== run ||
+        data.workspace !== parent || acceptRequests.has(run)) return;
+    if (!confirm(`Accept run ${run}?\nPromote saved output ${output}\n` +
+        `to workspace ${parent} at target revision ${target}?`)) return;
+    const token = session;
+    const controller = new AbortController();
+    acceptRequests.set(run, controller);
+    button.disabled = true;
+    $('preview-run').disabled = true;
+    $('review-status').textContent = 'Submitting this exact saved result…';
+    let message;
+    try {
+      const result = await withDeadline(controller, 12000, signal =>
+        get(`/api/runs/${run}/accept/${target}/${output}`, token, signal, 'POST'));
+      if (acceptRequests.get(run) !== controller) return;
+      if (result.run !== run || result.state !== 'accepted' || result.parent !== parent ||
+          !/^[a-f0-9]{32}$/.test(result.head) || result.head === target) throw new Error('unavailable');
+      message = `Accepted. Parent workspace now has revision ${result.head}.`;
+    } catch (error) {
+      if (acceptRequests.get(run) !== controller) return;
+      if (error.message === 'unauthenticated') {
+        lock('Browser authentication denied.', true);
+        return;
+      }
+      message = {
+        stale_revision: 'Acceptance refused: the result or workspace is stale. Open a fresh preview.',
+        forbidden: 'Acceptance denied.',
+        busy: 'Workbench is busy; nothing was promoted. Open a fresh preview when idle.',
+      }[error.message] ?? 'Acceptance outcome unknown. Check the timeline or CLI before retrying.';
+    } finally {
+      if (acceptRequests.get(run) === controller) acceptRequests.delete(run);
+    }
+    if (session === token && selectedRun === run && data.workspace === parent) {
+      $('preview-run').disabled = false;
+      $('review-status').textContent = message;
+    }
+  });
+  return button;
+}
+
 $('preview-run').addEventListener('click', async () => {
   const run = visibleRuns(data).find(item => item.id === selectedRun);
-  if (!session || previewRequest || $('console').hidden || !canPreview(run)) return;
+  if (!session || previewRequest || $('console').hidden || !canPreview(run) || acceptRequests.has(run.id)) return;
   clearPreview();
   const controller = new AbortController();
   const parent = data.workspace;
@@ -348,6 +399,7 @@ $('preview-run').addEventListener('click', async () => {
       el('p', stale ? 'Stale: a workspace head differed when previewed.'
         : 'Workspace heads matched when previewed. This does not check live edits.'),
       el('h3', 'Changed paths'), changes);
+    if (!stale) panel.append(acceptanceButton(result));
     panel.hidden = false;
     $('review-status').textContent = 'Saved result loaded.';
   } catch (error) {

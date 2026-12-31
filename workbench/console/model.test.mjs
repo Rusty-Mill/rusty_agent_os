@@ -49,14 +49,15 @@ test('cancel acceptance does not roll back lifecycle or replace the start grant'
   assert.equal(visibleRuns(ended)[0].state, 'cancelled');
 });
 
-test('job-linked publications appear in the matching run timeline without inventing a run', async () => {
+test('job-linked publications and owner promotion appear in the matching run timeline without inventing a run', async () => {
   const {applyPage, visibleRuns, visibleTimeline} = await load();
-  const data = applyPage({workspace: wid, cursor: '0', events: []}, {next: '3', events: [
+  const data = applyPage({workspace: wid, cursor: '0', events: []}, {next: '4', events: [
     event(1, {job_id: run, kind: 'publication', op: 'snapshot', result: 'committed'}),
-    event(2, {run, kind: 'lifecycle', result: 'running'}),
+    event(2, {run, kind: 'lifecycle', result: 'succeeded'}),
     event(3, {job_id: other, kind: 'publication', op: 'branch', result: 'committed'}),
+    event(4, {review_run: run, kind: 'publication', op: 'promote', result: 'committed'}),
   ]});
-  assert.deepEqual(visibleTimeline(data, run).map(row => row.seq), ['2', '1']);
+  assert.deepEqual(visibleTimeline(data, run).map(row => row.seq), ['4', '2', '1']);
   assert.deepEqual(visibleRuns(data).map(row => row.id), [run]);
 });
 

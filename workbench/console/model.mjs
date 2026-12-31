@@ -59,5 +59,5 @@ export async function withDeadline(controller, ms, operation) {
 }
 
 export function visibleTimeline(data, run) {
-  return data.events.filter(e => !run || (e.run ?? e.job_id) === run).reverse();
+  return data.events.filter(e => !run || (e.run ?? e.job_id ?? e.review_run) === run).reverse();
 }
