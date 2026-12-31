@@ -14,6 +14,52 @@ import test_service
 
 
 class Live(test_service.Service):
+    def test_owner_cancel_requires_origin_and_code_and_audits_stop(self):
+        _, wid, head, agent, original = self.edit_fixture()
+        code = secrets.token_hex(32)
+        with serve.Console(self.root, self.key, code) as gateway:
+            worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
+            worker.start()
+
+            def cancel(run, *, token=code, origin=f'http://{gateway.host}', body=None):
+                conn = http.client.HTTPConnection('127.0.0.1', gateway.server_port, timeout=5)
+                try:
+                    headers = {'Authorization': 'Bearer ' + token}
+                    if origin is not None:
+                        headers['Origin'] = origin
+                    conn.request('POST', f'/api/runs/{run}/cancel', body=body, headers=headers)
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            try:
+                unknown = 'a' * 32
+                self.assertEqual(cancel(unknown, origin='http://other.invalid')[0], 403)
+                self.assertEqual(cancel(unknown, origin=None)[0], 403)
+                self.assertEqual(cancel(unknown, token='wrong')[0], 401)
+                self.assertEqual(cancel(unknown, body=b'{}')[0], 400)
+                self.assertEqual(cancel(unknown), (403, {'error': 'forbidden'}))
+                run = self.agent(agent, 'run', wid, head, '5000').split()[1]
+                self.assertEqual(cancel(run), (200, {'run': run, 'state': 'stopping'}))
+                self.wait_run(run, 'cancelled')
+                self.assertEqual(cancel(run), (200, {'run': run, 'state': 'cancelled'}))
+                rows = [row for row in self.events(wid) if row.get('run') == run]
+                stopping, = [row for row in rows if row['op'] == 'cancel']
+                self.assertEqual((stopping['subject'], stopping['result']), ('owner', 'stopping'))
+                self.assertEqual(rows[-1]['result'], 'cancelled')
+                audit = self.root / 'events.log'
+                self.assertEqual(audit.stat().st_mode & 0o777, 0o600)
+                self.assertTrue(any(
+                    {'private', 'op=cancel', 'subject=owner', 'result=forbidden'} <= set(row.split())
+                    for row in audit.read_text(encoding='ascii').splitlines()
+                ))
+                self.assertEqual(len(self.ok('list').splitlines()), 1)
+                self.assertEqual(original.read_bytes(), b'private input\n')
+            finally:
+                gateway.shutdown()
+                worker.join(timeout=5)
+
     def test_run_and_publications_match_cli(self):
         _, wid, head, agent, original = self.edit_fixture()
         code = secrets.token_hex(32)
@@ -58,4 +104,5 @@ class Live(test_service.Service):
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest='Live.test_run_and_publications_match_cli')
+    unittest.main(defaultTest=['Live.test_run_and_publications_match_cli',
+                               'Live.test_owner_cancel_requires_origin_and_code_and_audits_stop'])

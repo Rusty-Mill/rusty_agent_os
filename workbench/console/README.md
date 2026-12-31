@@ -1,6 +1,6 @@
 # Workbench owner console (#2051)
 
-Read-only graph, inventory and timeline for one trusted local Workbench owner.
+Graph, inventory and timeline for one trusted local Workbench owner.
 Use a modern browser on the **same trusted Linux host** as the daemon. Do not
 forward the port, place it behind a proxy, use it in a shared browser profile,
 or give workloads access to the service account or its browser session.
@@ -35,9 +35,14 @@ new owner key, stop and relaunch the console with that key.
   Use the CLI to read older evidence. Empty, denied and unavailable are distinct.
   A temporary failure hides the view. After reconnect with the same key and
   store, the page resumes at its last accepted cursor without re-running work.
+- **Cancel (#2052):** select an accepted or running job and confirm its run ID.
+  A stop acknowledgment is not a final result; follow the timeline or use
+  `raosd status-run`. An already settled run is not undone. On a lost response,
+  check the run before retrying. Locking the page cannot retract a sent request.
 
 The browser is not given the daemon key, filesystem paths, a generic request
-relay, private audit records, or owner mutation methods. Workspaces and events
+relay or private audit records. The only mutation is a same-origin, authenticated
+POST to request cancellation through the daemon's existing owner API. Workspaces and events
 come from the existing authenticated Unix interface. The HTTP page source has
 no sample data; Node tests use explicitly synthetic event records. This is a
 trusted local console, not a defense against same-UID code, a compromised
@@ -52,5 +57,7 @@ python3 -B workbench/console/live.py
 
 HTTP tests use the real daemon with disposable workspaces. The live test also
 builds and runs the bounded edit worker; it matches run, checkpoint and child
-publication IDs with the CLI and checks that the original source is unchanged.
-Node tests cover display projection only; these tests do not drive a browser.
+publication IDs with the CLI, checks owner cancellation and its audited outcome,
+and checks that the original source is unchanged. Node tests cover display
+projection (including synthetic verification) and the refresh deadline. These
+tests do not drive a browser.
