@@ -5,7 +5,9 @@ The kernel protects resources. Userspace understands agents.
 
 **Workbench bootstrap.** The Linux service has an owner-only management CLI.
 Owners can import managed copies, checkpoint, compare, branch, restore and
-promote revisions without Git. No workload execution, MCP or browser console.
+promote revisions without Git. The [offline Linux package](docs/workbench/package.md)
+includes the [fixed edit helper](docs/workbench/runs.md), [stdio MCP adapter](workbench/mcp/README.md)
+and [local owner console](workbench/console/README.md).
 The native kernel is a parallel track, not a prerequisite for Workbench.
 
 ## Workbench · local service (#2041)
@@ -14,7 +16,7 @@ Use an unprivileged account reserved for the trusted service and its owner on
 Linux (prefer a dedicated VM). **Never run agents as this user** or give them
 its files, descriptors, processes or owner key. A private directory and a bearer
 key are not isolation from arbitrary code running under the same UID. This is
-management only, not the workspace admission protocol or a qualified job host.
+a management example, not the workspace admission protocol or a qualified job host.
 
 Tested on x86-64 Linux with rustc and Cargo 1.101.0, a system C linker, Bash
 and Python 3.14 (stdlib; use 3.11+). No external crates. From the repository
