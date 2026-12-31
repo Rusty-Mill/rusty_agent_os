@@ -6,7 +6,8 @@ header span {color: var(--muted)}
 header .tag {margin-left: auto; color: var(--accent); font-size: .9rem}
 main {max-width: 1240px; margin: auto; padding: 1rem max(4%, 1rem)}
 h1, h2, h3 {line-height: 1.25; margin: 0 0 .65rem}
-nav {display: flex; gap: .5rem; margin: 1rem 0}
+nav {display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0}
+@media (max-width: 350px) {nav button {padding-inline: .375rem}}
 button, select, input {border: 1px solid var(--line); border-radius: .4rem; min-height: 44px; padding: .45rem .75rem; color: inherit; background: #1b2932; font: inherit}
 button {cursor: pointer; text-align: left}
 button[aria-pressed=true] {border-color: var(--accent); background: #123631}

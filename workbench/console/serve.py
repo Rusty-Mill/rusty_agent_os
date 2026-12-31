@@ -91,6 +91,18 @@ def inventory(rows):
     return {'workspaces': result}
 
 
+def run_preview(rows, run):
+    # The only approved job produces a single path-status change, not file bytes.
+    if len(rows) != 2 or rows[1] != 'M note':
+        raise Unavailable()
+    names = ('parent', 'checkpoint', 'child', 'output', 'target', 'source_head',
+             'parent_head', 'child_head')
+    match = re.fullmatch(f'preview {run}' + f' ({ID})' * len(names), rows[0])
+    if not match:
+        raise Unavailable()
+    return dict(zip(names, match.groups()), run=run, changes=rows[1:])
+
+
 def timeline(rows, wid, after):
     if not 1 <= len(rows) <= 65:
         raise Unavailable()
@@ -240,7 +252,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, content, mime)
             return
         page = re.fullmatch(rf'/api/events/({ID})/({CURSOR})', self.path)
-        if self.path != '/api/workspaces' and not page:
+        preview = re.fullmatch(rf'/api/runs/({ID})/preview', self.path)
+        if self.path != '/api/workspaces' and not page and not preview:
             self.json_reply(404, {'error': 'not_found'})
             return
         if not self.authorized():
@@ -252,6 +265,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise Denied(400, 'invalid_request')
                 rows = service(self.server.socket_path, self.server.owner_key, f'events {wid} {after}')
                 value = timeline(rows, wid, after)
+            elif preview:
+                run = preview[1]
+                rows = service(self.server.socket_path, self.server.owner_key, f'preview {run}')
+                value = run_preview(rows, run)
             else:
                 value = inventory(service(self.server.socket_path, self.server.owner_key, 'list'))
         except Denied as error:

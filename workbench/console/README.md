@@ -39,6 +39,13 @@ new owner key, stop and relaunch the console with that key.
   A stop acknowledgment is not a final result; follow the timeline or use
   `raosd status-run`. An already settled run is not undone. On a lost response,
   check the run before retrying. Locking the page cannot retract a sent request.
+- **Preview (#2052):** select a successful run and choose **Preview saved
+  result**. The owner-only `raosd preview PRIVATE_DIR RUNID` backs this view.
+  It compares the run's immutable input and output checkpoints and shows the
+  recorded target parent revision, saved child head and both heads at the time
+  of the request. Differences flag a stale head; matching IDs do not rule out
+  unsaved live changes. `M note` means the file changed; no content is served.
+  Preview never publishes a change.
 
 The browser is not given the daemon key, filesystem paths, a generic request
 relay or private audit records. The only mutation is a same-origin, authenticated
@@ -58,6 +65,7 @@ python3 -B workbench/console/live.py
 HTTP tests use the real daemon with disposable workspaces. The live test also
 builds and runs the bounded edit worker; it matches run, checkpoint and child
 publication IDs with the CLI, checks owner cancellation and its audited outcome,
-and checks that the original source is unchanged. Node tests cover display
+and verifies that preview remains pinned across live changes and restart.
+The original source is unchanged. Node tests cover display
 projection (including synthetic verification) and the refresh deadline. These
 tests do not drive a browser.

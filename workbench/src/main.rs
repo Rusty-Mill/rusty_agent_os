@@ -144,7 +144,7 @@ fn run() -> io::Result<()> {
              raosd events PRIVATE_DIR ID AFTER or raosd snapshot PRIVATE_DIR ID HEAD or raosd diff PRIVATE_DIR ID FROM TO or \
              raosd restore PRIVATE_DIR ID HEAD REV or raosd promote PRIVATE_DIR PARENT CHILD REV or \
              raosd grant PRIVATE_DIR ID TTL_SECONDS or raosd revoke PRIVATE_DIR ID or raosd scope PRIVATE_DIR or \
-             raosd run PRIVATE_DIR ID HEAD WALL_MS or raosd status-run|cancel|result PRIVATE_DIR RUNID",
+             raosd run PRIVATE_DIR ID HEAD WALL_MS or raosd status-run|cancel|result|preview PRIVATE_DIR RUNID",
         )
     };
     let op = args.next().ok_or_else(usage)?;
@@ -157,7 +157,7 @@ fn run() -> io::Result<()> {
         Some(
             cmd @ ("status" | "stop" | "list" | "create" | "inspect" | "history" | "snapshot"
             | "diff" | "branch" | "evidence" | "restore" | "promote" | "events" | "grant"
-            | "revoke" | "scope" | "run" | "status-run" | "result" | "cancel"),
+            | "revoke" | "scope" | "run" | "status-run" | "result" | "preview" | "cancel"),
         ) => {
             let mut command = cmd.to_owned();
             for arg in args {
@@ -191,7 +191,7 @@ fn run() -> io::Result<()> {
                 (
                     "create" | "list" | "inspect" | "history" | "snapshot" | "diff" | "branch"
                     | "evidence" | "restore" | "promote" | "events" | "grant" | "revoke" | "scope"
-                    | "run" | "status-run" | "result" | "cancel",
+                    | "run" | "status-run" | "result" | "preview" | "cancel",
                     response,
                 ) if response == "ok\n" || response.ends_with("\nok\n") => {
                     print!("{}", &response[..response.len() - 3]);
