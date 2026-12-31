@@ -27,6 +27,8 @@ fn start(run: &str) -> Start<'_> {
         run,
         subject: "agent-a",
         grant: "grant-a",
+        cancel: "cancel-a",
+        until_ms: 1000,
         tool: "check",
         revision: REV,
         wall_ms: 200,
@@ -34,6 +36,74 @@ fn start(run: &str) -> Start<'_> {
 }
 
 const EMPTY: &[u8] = b"v1 0 14695981039346656037\n";
+
+thread_local! {
+    pub(super) static LOSE_ANCHOR_AFTER_ACCEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn failed_launch_without_terminal_record_quarantines_live_daemon() {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::new();
+    let root = f.0.clone();
+    import::private_dir(&root.join("approved")).unwrap();
+    import::private_dir(&root.join("approved/sample")).unwrap();
+    seed(&f, "approved/sample/note", b"input");
+    let owner = format!("{}{}\n", fresh_id().unwrap(), fresh_id().unwrap());
+    let key = crate::OwnerKey(owner.as_bytes().try_into().unwrap());
+    let server = std::thread::spawn(move || {
+        LOSE_ANCHOR_AFTER_ACCEPT.set(true);
+        crate::serve(&root, Duration::from_secs(2), key).unwrap();
+    });
+    let request = |key: &str, cmd: &str| {
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            if let Ok(stream) = UnixStream::connect(f.0.join("control.sock")) {
+                break stream;
+            }
+            assert!(Instant::now() < end, "daemon not ready");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(key.as_bytes()).unwrap();
+        stream.write_all(cmd.as_bytes()).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let created = request(&owner, "create sample");
+    let mut fields = created.split_whitespace().skip(1);
+    let wid = fields.next().unwrap();
+    let head = fields.next().unwrap();
+    let granted = request(&owner, &format!("grant {wid} 60"));
+    let agent = granted.strip_suffix("ok\n").unwrap();
+    let start = format!("run {wid} {head} 5000");
+    let first = request(agent, &start);
+    // Both snapshot preparation and the attempt to record Failed saw
+    // the missing anchor. Restore it without restarting the service.
+    fs::rename(f.0.join("held.head"), f.0.join(HEAD)).unwrap();
+    let page = request(&owner, &format!("events {wid} 0"));
+    let run = field(&page, "run=").unwrap();
+    let status = request(&owner, &format!("status-run {run}"));
+    let health = request(&owner, "status");
+    let snapshot = request(&owner, &format!("snapshot {wid} {head}"));
+    let retry = request(agent, &start);
+    let history = request(&owner, &format!("history {wid}"));
+    request(&owner, "stop");
+    server.join().unwrap();
+    assert!(page.contains("result=accepted"));
+    assert_eq!(status, format!("status {run} unknown\nok\n"));
+    for reply in [first, health, snapshot, retry] {
+        assert_eq!(reply, "enforcement_unavailable\n");
+    }
+    assert_eq!(history, "ok\n");
+}
 
 fn seed(f: &Fixture, name: &str, data: &[u8]) {
     let mut file = import::private_file(&f.0.join(name)).unwrap();

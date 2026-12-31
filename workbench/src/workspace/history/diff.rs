@@ -171,7 +171,20 @@ pub(in crate::workspace) fn equal(a: impl Read, b: impl Read) -> io::Result<bool
     Ok(decode(a, &mut objects)?.1 == decode(b, &mut objects)?.1)
 }
 
-pub(super) fn compare(a: impl Read, b: impl Read) -> io::Result<String> {
+pub(in crate::workspace) fn note(input: impl Read) -> io::Result<Vec<u8>> {
+    let mut objects = Objects::new();
+    let (tree, _) = decode(input, &mut objects)?;
+    let entry = tree.get("note").ok_or_else(corrupt)?;
+    objects
+        .into_iter()
+        .find_map(|((mode, value), id)| match value {
+            Content::File(bytes) if id == entry.object && mode == 0o600 => Some(bytes),
+            _ => None,
+        })
+        .ok_or_else(corrupt)
+}
+
+pub(in crate::workspace) fn compare(a: impl Read, b: impl Read) -> io::Result<String> {
     let mut objects = Objects::new();
     let (before, _) = decode(a, &mut objects)?;
     let (after, _) = decode(b, &mut objects)?;

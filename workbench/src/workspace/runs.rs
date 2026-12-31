@@ -1,0 +1,246 @@
+//! One authenticated command at a time. Grants disappear on restart.
+use super::{Store, corrupt, fresh_id, valid_id};
+use super::{history, valid_command};
+use crate::OwnerKey;
+use std::collections::HashMap;
+use std::io;
+use std::time::{Duration, Instant, SystemTime};
+mod active;
+mod candidate;
+pub(super) use candidate::Candidate;
+
+const UNAVAILABLE: &str = "enforcement_unavailable\n";
+fn bounded(text: &str, max: u64) -> bool {
+    text.len() <= 4
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && text.parse::<u64>().is_ok_and(|v| (1..=max).contains(&v))
+}
+pub(super) fn valid(command: &str) -> bool {
+    match command.split(' ').collect::<Vec<_>>().as_slice() {
+        ["grant", id, ttl] => valid_id(id) && bounded(ttl, 3600),
+        ["revoke" | "status-run" | "result" | "cancel", id] => valid_id(id),
+        ["run", wid, head, wall] => valid_id(wid) && valid_id(head) && bounded(wall, 5000),
+        ["scope"] => true,
+        _ => false,
+    }
+}
+
+struct Grant {
+    remaining: std::cell::Cell<u8>,
+    subject: String,
+    id: String,
+    key: OwnerKey,
+    expires: Instant,
+    until: SystemTime,
+}
+impl Grant {
+    fn live(&self) -> bool {
+        Instant::now() < self.expires && SystemTime::now() < self.until
+    }
+    fn audit(&self, store: &Store, op: &str, wid: &str) -> io::Result<()> {
+        let until = self
+            .until
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis();
+        store.events.policy(op, wid, &self.subject, &self.id, until)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Controller {
+    grants: HashMap<String, Grant>,
+    active: Option<active::Active>,
+    pub(crate) quarantine: bool,
+}
+impl Controller {
+    pub fn owner(&mut self, store: &Store, data: &[u8], owner: &OwnerKey) -> String {
+        self.manage(store, data, owner)
+            .unwrap_or_else(|_| UNAVAILABLE.into())
+    }
+    fn manage(&mut self, store: &Store, data: &[u8], owner: &OwnerKey) -> io::Result<String> {
+        self.ready(store)?;
+        let command = std::str::from_utf8(data).unwrap_or_default();
+        if !valid(command) {
+            let op = command.split(' ').next().unwrap_or_default();
+            if valid_command(command)
+                && matches!(op, "create" | "snapshot" | "branch" | "restore" | "promote")
+                && (self.active() || self.quarantine)
+            {
+                return Ok(store.denied(
+                    op,
+                    None,
+                    if self.quarantine {
+                        "enforcement_unavailable"
+                    } else {
+                        "busy"
+                    },
+                ));
+            }
+            return Ok(store.request(data));
+        }
+        match command.split(' ').collect::<Vec<_>>().as_slice() {
+            [op @ ("status-run" | "result" | "cancel"), id] => Ok(self
+                .view(store, None, op, id)?
+                .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
+            ["grant", wid, ttl] => {
+                if store.state(wid).is_err() {
+                    return Ok(store.denied("grant", None, "forbidden"));
+                }
+                if self.grants.get(*wid).is_some_and(Grant::live) {
+                    return Ok(store.denied("grant", Some(wid), "busy"));
+                }
+                let key = format!("{}{}\n", fresh_id()?, fresh_id()?);
+                if owner.authenticate(key.as_bytes()).is_some()
+                    || self
+                        .grants
+                        .values()
+                        .any(|g| g.key.authenticate(key.as_bytes()).is_some())
+                {
+                    return Err(corrupt());
+                }
+                let ttl = Duration::from_secs(ttl.parse().map_err(|_| corrupt())?);
+                let grant = Grant {
+                    remaining: std::cell::Cell::new(8),
+                    subject: fresh_id()?,
+                    id: fresh_id()?,
+                    key: OwnerKey(key.as_bytes().try_into().unwrap()),
+                    expires: Instant::now() + ttl,
+                    until: SystemTime::now() + ttl,
+                };
+                grant.audit(store, "grant", wid)?;
+                self.grants.insert((*wid).into(), grant);
+                Ok(key + "ok\n")
+            }
+            ["revoke", wid] => {
+                let Some(grant) = self.grants.remove(*wid) else {
+                    return Ok(store.denied("revoke", None, "forbidden"));
+                };
+                if let Some(a) = &self.active {
+                    a.revoke(&grant.id);
+                }
+                grant.audit(store, "revoke", wid)?;
+                Ok("ok\n".into())
+            }
+            _ => Ok(store.denied("unknown", None, "forbidden")),
+        }
+    }
+    pub fn agent(&mut self, store: &Store, frame: &[u8]) -> String {
+        self.authorized(store, frame)
+            .unwrap_or_else(|_| UNAVAILABLE.into())
+    }
+    fn authorized(&mut self, store: &Store, frame: &[u8]) -> io::Result<String> {
+        self.ready(store)?;
+        let Some((wid, g, data)) = self
+            .grants
+            .iter()
+            .find_map(|(wid, g)| g.key.authenticate(frame).map(|data| (wid, g, data)))
+        else {
+            return Ok(String::from_utf8_lossy(store.unauthenticated()).into_owned());
+        };
+        let cmd = std::str::from_utf8(data).unwrap_or_default();
+        let deny = |op: &str, reason: &str| -> io::Result<String> {
+            store
+                .events
+                .audit_denial(Some(&g.subject), op, Some(wid), Some(&g.id), reason)?;
+            Ok(format!("{reason}\n"))
+        };
+        if g.live() && valid(cmd) {
+            match cmd.split(' ').collect::<Vec<_>>().as_slice() {
+                ["scope"] => {
+                    let state = store.state(wid)?;
+                    if g.live() {
+                        return Ok(format!("scope {wid} {} edit-note\nok\n", state.head));
+                    }
+                }
+                [op @ ("status-run" | "result" | "cancel"), id] => {
+                    if let Some(reply) = self.view(store, Some(&g.id), op, id)?
+                        && g.live()
+                    {
+                        return Ok(reply);
+                    }
+                    return deny(op, "forbidden");
+                }
+                ["run", target, head, ms] if *target == wid => {
+                    let state = store.state(wid)?;
+                    if !state.known_head(head) {
+                        return deny("start", "forbidden");
+                    }
+                    if state.head != *head {
+                        return deny("start", "stale_revision");
+                    }
+                    if self.quarantine {
+                        return deny("start", "enforcement_unavailable");
+                    }
+                    if self.active() {
+                        return deny("start", "busy");
+                    }
+                    if g.remaining.get() == 0 {
+                        return deny("start", "forbidden");
+                    }
+                    return active::start(
+                        &mut self.active,
+                        &mut self.quarantine,
+                        store,
+                        &state,
+                        g,
+                        ms.parse().map_err(|_| corrupt())?,
+                    )
+                    .or_else(|error| {
+                        if self.quarantine {
+                            // Already accepted: not a new admission denial.
+                            Err(error)
+                        } else {
+                            deny("start", "enforcement_unavailable")
+                        }
+                    });
+                }
+                _ => (),
+            }
+        }
+        deny("unknown", "forbidden")
+    }
+    fn view(
+        &self,
+        store: &Store,
+        grant: Option<&str>,
+        op: &str,
+        id: &str,
+    ) -> io::Result<Option<String>> {
+        let Some((mut state, published)) = store.events.lookup(id, grant)? else {
+            return Ok(None);
+        };
+        if self.quarantine && matches!(state, "accepted" | "running" | "stopping") {
+            state = "unknown";
+        }
+        if op == "cancel" {
+            if state == "unknown" {
+                return Err(corrupt());
+            }
+            if matches!(state, "accepted" | "running") {
+                self.active
+                    .as_ref()
+                    .ok_or_else(corrupt)?
+                    .cancel(store, id, grant.is_none())?;
+                state = "stopping";
+            }
+        }
+        if op != "result" {
+            return Ok(Some(format!("status {id} {state}\nok\n")));
+        }
+        let Some(p) = published.filter(|_| state == "completed") else {
+            return Ok(None);
+        };
+        let (before, _) =
+            history::image(&store.state(&p.parent)?, &p.checkpoint)?.ok_or_else(corrupt)?;
+        let (after, _) = history::image(&store.state(&p.child)?, &p.output)?.ok_or_else(corrupt)?;
+        let diff = history::diff::compare(before, after)?;
+        if diff != "M note\nok\n" {
+            return Err(corrupt());
+        }
+        Ok(Some(format!(
+            "result {id} {} {} {} {}\n{diff}",
+            p.parent, p.checkpoint, p.child, p.output
+        )))
+    }
+}
