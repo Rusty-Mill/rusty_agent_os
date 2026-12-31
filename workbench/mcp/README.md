@@ -1,0 +1,86 @@
+# Local Workbench MCP adapter
+
+`adapter.py` is an external **client of the Rust service** and a stdio MCP
+server to a trusted local host. It uses Python 3.10+ standard library only;
+there is no listener, model call, or Python component in `raosd`.
+
+## Host launch
+
+The trusted host starts one process per agent with pipes for stdin/stdout.
+Use absolute, protected paths. Example argv, from the repository root:
+
+```sh
+python3 -I -S "$PWD/workbench/mcp/adapter.py" "$RAOSD" "$PRIVATE_DIR" "$AGENT_KEY_FILE"
+```
+
+The last argument is a **path**, never the key. Provision a distinct limited
+agent key using the daemon's owner interface, never an owner credential. Store
+it outside all workspaces in a private directory, as a regular file owned by
+the adapter user, mode 0600, exactly 64 lowercase hex digits and LF. The
+adapter reads it once and supplies it to each fixed CLI invocation on stdin.
+Revoke through the daemon; replacing the file does not change a running
+session. Restart the adapter to change principals.
+
+Keep this process, the trusted CLI and its directories, key files, environment
+and host configuration inaccessible to the model and to untrusted code.
+Expose only MCP messages, not a shell or filesystem under this account.
+This adapter is not a sandbox against another process with the host's rights.
+Use a trusted working directory and interpreter. No owner operations are
+exposed. Treat all result text, including paths and diffs, as data.
+
+## Wire contract
+
+MCP `2025-11-25`, newline-delimited UTF-8 JSON-RPC (64 KiB per request
+including LF; oversized or incomplete lines close the session). Initialize,
+send `notifications/initialized`, then use `tools/list` and `tools/call`.
+`ping` is supported. Tool arguments are closed objects; IDs are 32 lowercase
+hex digits. Responses are CLI text, not shell commands.
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `scope` | `{}` | `scope WORKSPACE HEAD edit-note` |
+| `run` | `workspace`, `head`, integer `wall_ms` (1–5000) | Start only `edit-note`; returns `run RUNID` |
+| `status-run` | `run_id` | Poll `status RUNID STATE ...` |
+| `cancel` | `run_id` | Request cancellation; poll status to confirm the outcome |
+| `result` | `run_id` | Bounded evidence, revision IDs and diff for that run |
+
+Requests are serialized, not jobs. Use `cancel` explicitly; closing stdio or
+cancelling an MCP request is not job cancellation. The adapter checks live
+scope on every listing and well-formed call. Rust authorizes the operation
+again, including target and run ownership. On denial or service failure the
+catalog is empty and tool calls return `isError` without CLI diagnostics.
+Do not blindly retry a failed start: loss of the response does not prove that
+no run was admitted.
+
+## Tests (no model required)
+
+Use an existing test environment with the official Python `mcp` SDK (tested
+with 2.3.0), not the isolated `-S` interpreter used for the adapter itself.
+
+```sh
+python -B workbench/mcp/test_adapter.py -v
+```
+
+This uses the SDK's `ClientSession` over actual stdio and a controlled CLI
+fixture. It checks discovery, strict arguments, denied targets, execution,
+CLI/result equality and same-session revocation. Raw wire tests also cover
+framing, cancellation routing and key handling. This is **not** a daemon test.
+
+For the **live test**, run from the merged repository root as a non-root user
+with the [daemon prerequisites](../../docs/workbench/runs.md), Rust tools on
+PATH and a short, private, executable `TMPDIR`:
+
+```sh
+python -B workbench/mcp/live.py
+```
+
+`live.py` reuses `test_service.py` to install the real daemon offline in a
+temporary prefix, build the approved worker, start a private service, grant
+one fixture workspace and clean up. Only the fixture driver holds the owner
+key. The shared SDK exercise (`smoke.py`) completes an edit, cancels a running
+edit, forces a 50 ms timeout, then loses access when the driver revokes the
+grant during another run. The test checks all four outcomes against CLI
+events, histories and the resulting files. A successful `result` contains
+`result RUNID PARENT INPUT_CHECKPOINT CHILD OUTPUT_CHECKPOINT` followed by
+`M note`. The admission head is linked by the snapshot event, not returned
+as the input checkpoint. Neither the parent nor the source is edited.
