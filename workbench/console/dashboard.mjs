@@ -4,6 +4,14 @@ const base = '/api/dashboard';
 const validId = id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
 const validName = name => typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(name);
 
+export function makeBrief(workspace, task) {
+  if (!validId(workspace?.id) || !validId(workspace.head) || typeof task !== 'string' ||
+      !task.trim() || task.length > 800 || /[\x00-\x09\x0b-\x1f\x7f]|[a-f0-9]{64}/i.test(task)) return '';
+  return `Workbench task · workspace ${workspace.id}\nExpected revision ${workspace.head}\n` +
+    'Check MCP scope first. Stop on mismatch, missing authority or unsupported work. Use only scoped Workbench tools. ' +
+    'Do not promote or retry an uncertain result. Return the run ID and changed paths for owner review.\n\n' + task.trim();
+}
+
 export function actionPath(action, agent, workspace) {
   const root = `${base}/${action}`;
   if (action === 'sync') return validId(workspace?.id) ? `${root}/${workspace.id}` : null;
@@ -38,6 +46,18 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
   const profile = ui('agent'), recent = ui('recent'), name = ui('name');
   let snapshot, workspace, reading, writing, disabled, blocked;
   const selected = () => snapshot?.agents.find(agent => agent.name === profile.value);
+  const task = ui('task'), brief = ui('brief');
+  function clearBrief() {
+    brief.value = ui('hint').textContent = '';
+    brief.hidden = true;
+  }
+  task.addEventListener('input', clearBrief);
+  ui('prepare').addEventListener('click', () => {
+    brief.value = snapshot && !blocked ? makeBrief(workspace, task.value) : '';
+    brief.hidden = !brief.value;
+    ui('hint').textContent = brief.value ? 'Review and copy manually. Nothing sent or granted.'
+      : 'Select a workspace and enter 1–800 characters without keys or control characters.';
+  });
 
   function render() {
     const agent = selected();
@@ -75,6 +95,9 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     blocked = disabled = false;
     delete ui('evidence').dataset.state;
     ui('panel').hidden = true;
+    ui('external').open = false;
+    task.value = '';
+    clearBrief();
     ui('panel').open = true;
     name.value = '';
     options(profile, []);
@@ -83,6 +106,10 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
   }
 
   async function refresh(current, preferred, run) {
+    if (workspace?.id !== current?.id || workspace?.head !== current?.head) {
+      task.value = '';
+      clearBrief();
+    }
     workspace = current;
     if (snapshot) render();
     if (disabled || blocked || reading || writing) return;
