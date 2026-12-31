@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ID = '[0-9a-f]{32}'
-SCOPE = re.compile(f'scope {ID} {ID} (edit-note|edit-usage)\n?')
+SCOPE = re.compile(f'scope {ID} {ID} (edit-note|edit-usage|edit-comment)\n?')
 IDENTIFIER = {'type': 'string', 'pattern': f'^{ID}$'}
 RUN_ID = {'run_id': IDENTIFIER}
 WALL = {'type': 'integer', 'minimum': 1, 'maximum': 5000}
@@ -22,11 +22,20 @@ TOOLS = {
 }
 
 
+TEXT = {'type': 'string', 'maxLength': 48, 'pattern': r'^[A-Z][A-Za-z]*( [A-Za-z]+)+\.$',
+        'description': 'Explain main in one capitalized sentence. ASCII letters, single spaces, final period.'}
+
+
 def catalog(profile):
-    return [{'name': name, 'description': description.format(profile=profile), 'inputSchema': {
-        'type': 'object', 'properties': fields, 'required': list(fields),
-        'additionalProperties': False,
-    }} for name, (description, fields) in TOOLS.items()]
+    tools = []
+    for name, (description, fields) in TOOLS.items():
+        if name == 'run' and profile == 'edit-comment':
+            fields = dict(fields, text=TEXT)
+        tools.append({'name': name, 'description': description.format(profile=profile), 'inputSchema': {
+            'type': 'object', 'properties': fields, 'required': list(fields),
+            'additionalProperties': False,
+        }})
+    return tools
 
 
 def read_key(path):
@@ -47,6 +56,8 @@ def arguments(name, values):
     if not isinstance(name, str) or name not in TOOLS or not isinstance(values, dict):
         raise ValueError
     fields = TOOLS[name][1]
+    if name == 'run' and 'text' in values:
+        fields = dict(fields, text=TEXT)
     if values.keys() != fields.keys():
         raise ValueError
     args = []
@@ -54,6 +65,9 @@ def arguments(name, values):
         value = values[field]
         if field == 'wall_ms':
             if type(value) is not int or not 1 <= value <= 5000:
+                raise ValueError
+        elif field == 'text':
+            if not isinstance(value, str) or len(value) > TEXT['maxLength'] or not re.fullmatch(TEXT['pattern'], value):
                 raise ValueError
         elif not isinstance(value, str) or not re.fullmatch(ID, value):
             raise ValueError
@@ -90,6 +104,8 @@ class Session:
                 raise ValueError
             if listing:
                 return {'tools': catalog(match[1])}
+            if name == 'run' and ('text' in params.get('arguments', {})) != (match[1] == 'edit-comment'):
+                raise ValueError
             text = scope if name == 'scope' else self.cli(name, *args)
             error = False
         except (ValueError, OSError, subprocess.SubprocessError):

@@ -1,6 +1,6 @@
 //! Only the main loop can move a candidate into the store. The supervisor
 //! sees committed input bytes and a stop interlock, never a workspace handle.
-use super::{Controller, Grant, Store, corrupt, fresh_id};
+use super::{Authorized, Controller, Store, corrupt, fresh_id};
 use crate::execution::{self, Outcome, Phase, Stop};
 use crate::workspace::{
     events::{
@@ -62,7 +62,7 @@ impl Plan {
         None
     }
     fn supervise(&self, events: &Journal, input: &[u8], wall: Duration) -> Outcome {
-        execution::execute(self.edit.tool(), self.edit.target(), input, wall, |phase| {
+        execution::execute(self.edit, self.edit.target(), input, wall, |phase| {
             if events.ready().is_err() || !capacity() {
                 return Some(Stop::ControlLost);
             }
@@ -146,7 +146,7 @@ impl Active {
     fn launch(
         store: &Store,
         state: &State,
-        g: &Grant,
+        Authorized { grant: g, edit }: Authorized<'_>,
         id: &str,
         cancel: String,
         wall: Duration,
@@ -166,9 +166,9 @@ impl Active {
         if base != state.head {
             return Err(corrupt());
         }
-        let input = history::diff::input(body, g.edit)?;
+        let input = history::diff::input(body, edit)?;
         let plan = Arc::new(Plan {
-            edit: g.edit,
+            edit,
             id: id.into(),
             wid: state.id.clone(),
             head: base,
@@ -235,9 +235,10 @@ pub(super) fn start(
     quarantine: &mut bool,
     store: &Store,
     state: &State,
-    g: &Grant,
+    authorized: Authorized<'_>,
     ms: u64,
 ) -> io::Result<String> {
+    let Authorized { grant: g, edit } = authorized;
     if !capacity()
         || history::catalog(state)?.len() >= crate::workspace::LIMIT - 1
         || store.ids()?.len() >= crate::workspace::LIMIT
@@ -245,7 +246,7 @@ pub(super) fn start(
         return Err(corrupt());
     }
     let source = state.source()?;
-    let pins = history::preflight(&source, g.edit)?;
+    let pins = history::preflight(&source, edit)?;
     if !g.live() {
         return Err(corrupt());
     }
@@ -256,7 +257,8 @@ pub(super) fn start(
         run: &id,
         subject: &g.subject,
         grant: &g.id,
-        tool: g.edit.tool(),
+        tool: edit.tool(),
+        comment: edit.comment(),
         revision: &state.head,
         wall_ms: ms,
         cancel: &cancel,
@@ -270,7 +272,7 @@ pub(super) fn start(
     match Active::launch(
         store,
         state,
-        g,
+        authorized,
         &id,
         cancel,
         Duration::from_millis(ms),

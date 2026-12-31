@@ -1,5 +1,8 @@
 # Owner-authorized Workbench usage edit
 
+For an agent-authored explanation instead, see [the separate comment grant](comment.md).
+The usage grant never accepts text.
+
 Use a disposable, approved copy of the Workbench package (the directory containing `Cargo.toml`), not a live checkout or installation. Check the intended source and workspace before granting. The service checks the edit, not repository provenance. Install the matching trusted daemon and `raos-edit` as in [execution](execution.md).
 
 1. As owner, issue `raosd grant-usage PRIVATE_DIR ID TTL_SECONDS` (1–3600 seconds). Supply the owner key on stdin and deliver the returned bearer key privately, never in arguments, logs or the workspace. Only one live grant per workspace is allowed. `grant` remains note-only; revoke and issue a new key to change tools.

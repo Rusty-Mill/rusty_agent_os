@@ -98,9 +98,7 @@ def inventory(rows):
 
 
 def run_preview(rows, run):
-    # Each approved profile produces one fixed path-status change, never file bytes.
-    if (len(rows) < 2 or rows[1] not in ('M note', 'M src/main.rs')
-            or rows[2:] not in ([], ['review rejected'])):
+    if len(rows) < 2 or rows[1] not in ('M note', 'M src/main.rs'):
         raise Unavailable()
     names = ('parent', 'checkpoint', 'child', 'output', 'target', 'source_head',
              'parent_head', 'child_head')
@@ -108,8 +106,17 @@ def run_preview(rows, run):
     if not match:
         raise Unavailable()
     result = dict(zip(names, match.groups()), run=run, changes=rows[1:2])
-    if len(rows) == 3:
+    tail = rows[2:]
+    if rows[1] == 'M src/main.rs' and tail and tail[0].startswith('+// Workbench: '):
+        text = tail[0].removeprefix('+// Workbench: ')
+        if len(text) > 48 or not re.fullmatch(r'[A-Z][A-Za-z]*( [A-Za-z]+)+\.', text):
+            raise Unavailable()
+        result['added'] = tail[0][1:]
+        tail = tail[1:]
+    if tail == ['review rejected']:
         result['rejected'] = True
+    elif tail:
+        raise Unavailable()
     return result
 
 

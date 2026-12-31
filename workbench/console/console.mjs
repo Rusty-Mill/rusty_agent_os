@@ -425,6 +425,10 @@ $('preview-run').addEventListener('click', async () => {
       el('p', stale ? 'Stale: a workspace head differed when previewed.'
         : 'Workspace heads matched when previewed. This does not check live edits.'),
       el('h3', 'Changed paths'), changes);
+    if (result.added) {
+      panel.append(el('h3', 'Added above fn main() · agent text'), el('pre', result.added),
+        el('p', 'No build or test evidence for this comment.'));
+    }
     if (result.rejected) {
       panel.append(el('p', 'This exact saved result was previously rejected.'));
     } else if (!stale) {

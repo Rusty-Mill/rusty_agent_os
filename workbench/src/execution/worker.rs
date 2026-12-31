@@ -120,9 +120,18 @@ fn main() {
         {
             _exit(125);
         }
+        let mut comment = [0u8; 64];
         let replacement = match go {
             b'G' => SUFFIX,
             b'U' => profile::USAGE,
+            b'C' => {
+                // One bounded pipe write from the supervisor; short reads fail its exact check.
+                let n = syscall(0, 0, comment.as_mut_ptr(), comment.len());
+                if n <= 0 || n > comment.len() as i64 {
+                    _exit(125);
+                }
+                &comment[..n as usize]
+            }
             _ => _exit(125),
         };
         // Compile-time only harmless probes. Even if a syscall unexpectedly

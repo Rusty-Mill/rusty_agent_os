@@ -48,7 +48,7 @@ async def wait(client, rid, expected):
 
 
 async def exercise(binary, root, key, revoke=None, *, profile='edit-note'):
-    change = {'edit-note': 'M note', 'edit-usage': 'M src/main.rs'}[profile]
+    change = {'edit-note': 'M note', 'edit-usage': 'M src/main.rs', 'edit-comment': 'M src/main.rs'}[profile]
     server = StdioServerParameters(command=sys.executable,
         args=['-I', '-S', str(ADAPTER), str(binary), str(root), str(key)])
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
@@ -60,6 +60,17 @@ async def exercise(binary, root, key, revoke=None, *, profile='edit-note'):
         check(match, 'unexpected grant')
         workspace, head = match.groups()
         launch = dict(workspace=workspace, head=head, wall_ms=5000)
+        schema = next(t.input_schema for t in tools if t.name == 'run')
+        fields = set(launch)
+        if profile == 'edit-comment':
+            fields.add('text')
+            await call(client, 'run', launch, denied=True)
+            for bad in ['Bad\nline.', 'Bad é.', '/// Doc', 'A ' + 'a' * 46 + '.', 5]:
+                await call(client, 'run', dict(launch, text=bad), denied=True)
+            launch['text'] = 'Handles command line requests.'
+        else:
+            await call(client, 'run', dict(launch, text='Handles command line requests.'), denied=True)
+        check(set(schema['properties']) == fields == set(schema['required']), 'wrong run fields')
         await call(client, 'run', {**launch, 'tool': 'other'}, denied=True)
         await call(client, 'run', {**launch, 'path': 'src/main.rs'}, denied=True)
         # A well-formed but ungranted target must be denied by the daemon itself.

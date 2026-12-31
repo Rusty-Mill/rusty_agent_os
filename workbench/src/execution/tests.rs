@@ -273,7 +273,7 @@ fn concurrent_admission_never_consumes_a_second_slot() {
 fn missing_capacity_refuses_before_bootstrap() {
     let _f = Fixture::new();
     let mut phases = vec![];
-    let result = execute("edit-note", "note", b"", Duration::from_secs(1), |phase| {
+    let result = execute(Edit::Note, "note", b"", Duration::from_secs(1), |phase| {
         phases.push(phase);
         Some(Stop::ControlLost)
     });

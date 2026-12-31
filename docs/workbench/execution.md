@@ -1,17 +1,18 @@
 # One-file edit adapter · #2048
 
 This is a **private foundation**, not a launch endpoint or a general Linux
-sandbox. The only operation is `edit-note`: append `edited by Workbench` and
+sandbox. The default operation is `edit-note`: append `edited by Workbench` and
 a newline to a disposable copy of the `note` bytes from one revision. It never
-runs workspace code. The built-in has a fixed 500 ms pause so timeouts and
-in-flight cancellation can be exercised. No arguments, environment, executable,
-host path, syscall profile or output size can be selected by a client.
+runs workspace code. Separate [usage](usage.md) and [comment](comment.md)
+grants project only the authorized replacement bytes. The built-in pauses for
+500 ms to exercise timeouts and in-flight cancellation. Clients cannot select
+worker arguments, environment, executable, host path or syscall profile.
 
 ## Internal API
 
 ```rust
-execution::execute(tool, target, input, wall, check) -> execution::Outcome
-// tool: &str = "edit-note"; target: &str = "note" (literal, NOT a path)
+execution::execute(edit, target, input, wall, check) -> execution::Outcome
+// edit: Edit = Edit::Note; target: &str = "note" (literal, NOT a path)
 // input: &[u8]; wall: Duration (1–5000 ms, including setup)
 // check: impl FnMut(Phase) -> Option<Stop>
 ```
@@ -19,7 +20,7 @@ execution::execute(tool, target, input, wall, check) -> execution::Outcome
 Only a trusted service controller may call this synchronous adapter. Before
 calling, reserve the workspace writer and protected host headroom, authorize
 this exact operation and revision, persist acceptance and read the authorized
-`note` value from committed history. Never dereference a client-supplied path.
+target bytes from committed history. Never dereference a client-supplied path.
 Run supervision independently of the control loop so cancellation remains
 available. The controller must be the exclusive reaper for this child.
 
@@ -66,8 +67,8 @@ close-on-exec before exec and closed again before the filter.
 
 | Boundary | Enforced envelope |
 | --- | --- |
-| Writable storage | One anonymous memfd initialized from the input, with space for exactly the fixed append. Growth and shrinkage sealed and checked before launch. Total at most 4096 bytes. Worker receives only a write-only descriptor at the append offset. No workspace, staging path or other file handle. |
-| Output | No retained stdout/stderr logs. fd 1 is the copy, fd 2 is a readiness pipe (one byte consumed), fd 0 is the one-byte dispatch pipe. Any extra pipe writes are kernel-bounded and cannot extend the deadline. |
+| Writable storage | One anonymous memfd initialized from the note or empty for a source edit, with space for exactly the authorized replacement. Growth and shrinkage sealed and checked before launch. Total at most 4096 bytes. Worker receives only a write-only descriptor at the append offset. No workspace, staging path or other file handle. |
+| Output | No retained stdout/stderr logs. fd 1 is the copy, fd 2 is a readiness pipe (one byte consumed), fd 0 is the dispatch pipe (one byte, plus the bounded line only for comments). Any extra pipe writes are kernel-bounded and cannot extend the deadline. |
 | Resource caps | Before readiness set and read back hard and soft CPU 1 s, address space 32 MiB, file size 4096 bytes, descriptors 3 and core size 0. Disable dumpability. Exactly one worker, with no fork, exec or thread creation after setup. One slot per service process; these are not host-wide quotas. |
 | Isolation | Require no-new-privileges and seccomp. Check x86-64 architecture; permit only read, write, nanosleep and exit_group. Kill on everything else, including file lookup, socket creation, signals and process inspection. No new handles, mappings or descendants. |
 | Stop | Check monotonic elapsed time and interlock at most 5 ms apart while polling, subject to scheduling and controller latency. Kill and wait before returning a stop. Arm SIGKILL on launcher death before exec, check parent identity for the setup race, and verify the signal again in the helper. No real-time scheduling guarantee. |

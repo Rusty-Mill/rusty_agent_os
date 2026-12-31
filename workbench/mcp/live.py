@@ -38,6 +38,60 @@ class Live(test_service.Service):
                           preview['child'], preview['output'], preview['changes']),
                          (parent, head, checkpoint, child, output, [change]))
 
+    def test_comment(self):
+        import http.client
+        import json
+        import secrets
+        import threading
+
+        self.install_worker()
+        package = Path(test_service.__file__).resolve().parent
+        approved = self.root / 'approved'
+        approved.mkdir(mode=0o700)
+        source = shutil.copytree(package, approved / 'wb', symlinks=True,
+                                 ignore=shutil.ignore_patterns('target', '__pycache__'))
+        source.chmod(0o700)
+        original = (source / 'src/main.rs').read_bytes()
+        self.start()
+        _, wid, head, _ = self.ok('create', 'wb').split()
+        key = self.agent_file(self.ok('grant-comment', wid, '60').encode())
+        code = secrets.token_hex(32)
+        with serve.Console(self.root, self.key, code) as gateway:
+            thread = threading.Thread(target=gateway.serve_forever, args=(.02,))
+            thread.start()
+
+            def request(method, path):
+                conn = http.client.HTTPConnection(gateway.host, timeout=5)
+                try:
+                    conn.request(method, f'/api/runs/{run}/{path}', headers={
+                        'Authorization': 'Bearer ' + code, 'Origin': 'http://' + gateway.host})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    return json.load(response)
+                finally:
+                    conn.close()
+
+            try:
+                for decision in ['reject', 'accept']:
+                    ids = asyncio.run(smoke.exercise(self.binary, self.root, key, profile='edit-comment'))
+                    run, parent, checkpoint, child, output = ids
+                    preview = request('GET', 'preview')
+                    self.assertNotIn('independent', preview)
+                    self.assertEqual(preview['added'], '// Workbench: Handles command line requests.')
+                    self.check_console(run, parent, head, checkpoint, child, output,
+                                       'edit-comment', 'M src/main.rs')
+                    result = request('POST', f'{decision}/{head}/{output}')
+                    self.assertEqual(result['state'], decision + 'ed')
+                    if decision == 'reject':
+                        self.assertTrue(request('GET', 'preview')['rejected'])
+                    expected = original if decision == 'reject' else original.replace(
+                        b'fn main()', preview['added'].encode() + b'\nfn main()')
+                    self.assertEqual((self.root / 'workspaces' / wid / 'tree/src/main.rs').read_bytes(), expected)
+                    self.assertEqual((source / 'src/main.rs').read_bytes(), original)
+            finally:
+                gateway.shutdown()
+                thread.join()
+
     def test_usage(self):
         package = Path(test_service.__file__).resolve().parent
         install = self.root / 'bin'
@@ -125,4 +179,4 @@ class Live(test_service.Service):
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage'], verbosity=2)
+    unittest.main(defaultTest=['Live.test_stdio', 'Live.test_usage', 'Live.test_comment'], verbosity=2)
