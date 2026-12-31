@@ -10,6 +10,11 @@ let inventory = [];
 let data = newData(null);
 let timer;
 let request;
+let cancellation;
+
+function canCancel(run) {
+  return run && ['accepted', 'running'].includes(run.state);
+}
 
 function el(tag, text) {
   const node = document.createElement(tag);
@@ -64,6 +69,8 @@ function render() {
   const runs = visibleRuns(data);
   const run = runs.find(item => item.id === selectedRun);
   selectedRun = run?.id ?? null;
+  $('cancel-run').hidden = !canCancel(run);
+  $('cancel-run').disabled = Boolean(cancellation);
   const title = {graph: 'Relationship graph', inventory: 'Inventory', timeline: 'Timeline'};
   body.replaceChildren(el('h2', title[activeView]));
   detail.replaceChildren(el('h2', 'Selection'));
@@ -151,10 +158,12 @@ function render() {
   });
 }
 
-async function get(path, token, signal) {
+async function get(path, token, signal, method = 'GET') {
   const response = await fetch(path, {
     headers: {Authorization: 'Bearer ' + token}, cache: 'no-store', credentials: 'omit',
-    mode: 'same-origin', redirect: 'error', signal,
+    mode: 'same-origin', redirect: 'error', signal, method,
+    // Keep same-origin POST Origin non-null despite the document's no-referrer default.
+    referrerPolicy: method === 'POST' ? 'same-origin' : 'no-referrer',
   });
   if (!response.ok) {
     const body = await response.json();
@@ -171,6 +180,9 @@ function cancelRefresh() {
 
 function lock(message, focus = false) {
   cancelRefresh();
+  cancellation?.abort();
+  cancellation = null;
+  $('run-action').textContent = '';
   session = null;
   selectedRun = null;
   data = newData(null);
@@ -229,7 +241,7 @@ async function refresh() {
     $('lock').hidden = false;
     $('console').hidden = false;
     if (first) views.find(tab => tab.dataset.view === activeView).focus();
-    setStatus(added === 64 ? 'Connected · loading more history' : 'Connected · read only');
+    setStatus(added === 64 ? 'Connected · loading more history' : 'Connected');
     if (added === 64) delay = 100;
   } catch (error) {
     if (request !== controller) return;
@@ -271,6 +283,39 @@ $('login').addEventListener('submit', event => {
   refresh();
 });
 $('lock').addEventListener('click', () => lock('Locked. Enter your browser code to reconnect.', true));
+$('cancel-run').addEventListener('click', async () => {
+  const run = visibleRuns(data).find(item => item.id === selectedRun);
+  if (!session || cancellation || $('console').hidden || !canCancel(run)) return;
+  if (!confirm(`Request cancellation of run ${run.id}?`)) return;
+  const controller = new AbortController();
+  cancellation = controller;
+  $('cancel-run').disabled = true;
+  $('run-action').textContent = `Requesting cancellation of ${run.id}…`;
+  try {
+    const result = await withDeadline(controller, 12000, signal =>
+      get(`/api/runs/${run.id}/cancel`, session, signal, 'POST'));
+    if (cancellation !== controller) return;
+    if (result.run !== run.id || !['stopping', 'completed', 'failed', 'cancelled',
+      'timed_out', 'denied'].includes(result.state)) throw new Error('unavailable');
+    $('run-action').textContent = result.state === 'stopping'
+      ? `Stop requested for ${run.id}. Check the timeline for the final outcome.`
+      : `Run ${run.id} is already ${result.state}. No result was undone.`;
+  } catch (error) {
+    if (cancellation !== controller) return;
+    if (error.message === 'unauthenticated') {
+      lock('Browser authentication denied.', true);
+      return;
+    }
+    $('run-action').textContent = error.message === 'forbidden'
+      ? `Cancellation denied for ${run.id}.`
+      : `Cancellation outcome for ${run.id} is unavailable. Check the timeline or CLI before retrying.`;
+  } finally {
+    if (cancellation === controller) {
+      cancellation = null;
+      $('cancel-run').disabled = false;
+    }
+  }
+});
 $('workspaces').addEventListener('change', event => select(event.target.value));
 for (const tab of views) tab.addEventListener('click', () => {
   activeView = tab.dataset.view;

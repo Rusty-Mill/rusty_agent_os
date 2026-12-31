@@ -1,4 +1,4 @@
-"""Single-owner, read-only loopback gateway to the Workbench Unix service."""
+"""Single-owner loopback gateway to the Workbench Unix service."""
 import argparse
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -181,10 +181,50 @@ class Handler(BaseHTTPRequestHandler):
     def json_reply(self, code, value):
         self.reply(code, json.dumps(value, separators=(',', ':')).encode('ascii'))
 
-    def do_POST(self):
+    def unsupported(self):
         self.send_error(405)
 
-    do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = do_POST
+    do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = unsupported
+
+    def authorized(self, *, require_origin=False):
+        origin = [f'http://{self.server.host}']
+        allowed = (origin,) if require_origin else ([], origin)
+        if (self.headers.get_all('Origin', []) not in allowed
+                or self.headers.get_all('Sec-Fetch-Site', []) not in ([], ['same-origin'])):
+            self.json_reply(403, {'error': 'forbidden'})
+            return False
+        supplied = self.headers.get_all('Authorization', [])
+        if len(supplied) != 1 or not compare_digest(supplied[0].encode('latin-1'), self.server.authorization):
+            self.json_reply(401, {'error': 'unauthenticated'})
+            return False
+        return True
+
+    def do_POST(self):
+        if self.headers.get_all('Host', []) != [self.server.host]:
+            self.json_reply(403, {'error': 'forbidden'})
+            return
+        route = re.fullmatch(rf'/api/runs/({ID})/cancel', self.path)
+        if not route:
+            self.send_error(405)
+            return
+        if not self.authorized(require_origin=True):
+            return
+        if self.headers.get_all('Content-Length', []) not in ([], ['0']) or 'Transfer-Encoding' in self.headers:
+            self.json_reply(400, {'error': 'invalid_request'})
+            return
+        run = route[1]
+        try:
+            rows = service(self.server.socket_path, self.server.owner_key, f'cancel {run}')
+            states = 'stopping|completed|failed|cancelled|timed_out|denied'
+            result = re.fullmatch(rf'status {run} ({states})', rows[0]) if len(rows) == 1 else None
+            if not result:
+                raise Unavailable()
+        except Denied as error:
+            self.json_reply(error.status, {'error': error.code})
+        except (OSError, UnicodeError, Unavailable):
+            self.json_reply(503, {'error': 'unavailable'})
+        else:
+            self.json_reply(200, {'run': run, 'state': result[1]})
 
     def do_GET(self):
         if self.headers.get_all('Host', []) != [self.server.host]:
@@ -203,13 +243,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/api/workspaces' and not page:
             self.json_reply(404, {'error': 'not_found'})
             return
-        if (self.headers.get_all('Origin', []) not in ([], [f'http://{self.server.host}'])
-                or self.headers.get_all('Sec-Fetch-Site', []) not in ([], ['same-origin'])):
-            self.json_reply(403, {'error': 'forbidden'})
-            return
-        supplied = self.headers.get_all('Authorization', [])
-        if len(supplied) != 1 or not compare_digest(supplied[0].encode('latin-1'), self.server.authorization):
-            self.json_reply(401, {'error': 'unauthenticated'})
+        if not self.authorized():
             return
         try:
             if page:

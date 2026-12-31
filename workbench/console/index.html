@@ -29,7 +29,9 @@
       <section id="view" aria-label="Selected view"></section>
       <aside id="detail" aria-label="Selection details"></aside>
     </div>
-    <p class="muted">Read only. The console shows the most recent 256 loaded events for the selected workspace. Private audit records are not shown.</p>
+    <button id="cancel-run" type="button" hidden>Request run cancellation</button>
+    <p id="run-action" role="status"></p>
+    <p class="muted">The console shows the most recent 256 loaded events for the selected workspace. Private audit records are not shown.</p>
   </section>
 </main>
 </body>
