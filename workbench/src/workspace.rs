@@ -257,7 +257,10 @@ impl Store {
                     "branch" => self.branch(&state, rest),
                     "evidence" => Ok(state.evidence + "ok\n"),
                     "restore" => self.restore(&state, rest),
-                    "promote" => self.promote(&state, rest),
+                    "promote" => {
+                        let (child, rev) = rest.split_once(' ').ok_or_else(corrupt)?;
+                        self.promote(&state, child, rev, None)
+                    }
                     _ => history::request(&state, op, rest, &self.events),
                 }
             }

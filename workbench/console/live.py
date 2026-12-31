@@ -14,6 +14,69 @@ import test_service
 
 
 class Live(test_service.Service):
+    def test_owner_accept_promotes_only_the_exact_preview(self):
+        old, wid, head, agent, original = self.edit_fixture()
+        run = self.agent(agent, 'run', wid, head, '5000').split()[1]
+        self.wait_run(run, 'completed')
+        _, _, _, _, child, output, target, source_head, _, _ = self.ok('preview', run).splitlines()[0].split()
+        self.assertEqual(target, head)
+        tree = self.root / 'workspaces'
+        parent_note, child_note = (tree / item / 'tree/note' for item in (wid, child))
+        before, after = parent_note.read_bytes(), child_note.read_bytes()
+        self.assertNotEqual(before, after)
+        code = secrets.token_hex(32)
+        with serve.Console(self.root, self.key, code) as gateway:
+            worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
+            worker.start()
+
+            def accept(target=head, revision=output, *, origin=f'http://{gateway.host}', token=code, body=None):
+                conn = http.client.HTTPConnection('127.0.0.1', gateway.server_port, timeout=5)
+                try:
+                    headers = {'Authorization': 'Bearer ' + token}
+                    if origin is not None:
+                        headers['Origin'] = origin
+                    conn.request('POST', f'/api/runs/{run}/accept/{target}/{revision}', body=body, headers=headers)
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    conn.close()
+
+            try:
+                self.assertEqual(accept(origin='http://other.invalid')[0], 403)
+                self.assertEqual(accept(origin=None)[0], 403)
+                self.assertEqual(accept(token='wrong')[0], 401)
+                self.assertEqual(accept(body=b'{}')[0], 400)
+                self.agent(agent, 'accept', run, head, output, denied=True)
+                self.assertEqual(accept(target=secrets.token_hex(16)), (409, {'error': 'stale_revision'}))
+                self.assertEqual(accept(revision=source_head), (409, {'error': 'stale_revision'}))
+                for note, saved in [(parent_note, before), (child_note, after)]:
+                    note.write_bytes(b'uncheckpointed fixture change\n')
+                    self.assertEqual(accept(), (409, {'error': 'stale_revision'}))
+                    self.assertEqual(note.read_bytes(), b'uncheckpointed fixture change\n')
+                    self.assertEqual(self.ok('inspect', wid).split()[2], head)
+                    note.write_bytes(saved)
+                status, result = accept()
+                new_head = self.ok('inspect', wid).split()[2]
+                self.assertNotEqual(new_head, head)
+                self.assertEqual((status, result), (200, dict(run=run, state='accepted', parent=wid, head=new_head)))
+                self.assertEqual((parent_note.read_bytes(), child_note.read_bytes(), original.read_bytes()),
+                                 (after, after, before))
+                self.ok('stop')
+                old.wait(timeout=5)
+                self.start()
+                self.assertEqual(accept(), (409, {'error': 'stale_revision'}))
+                row, = [row for row in self.events(wid) if row['op'] == 'promote']
+                self.assertEqual((row['subject'], row['review_run'], row['input'], row['checkpoint'], row['revision']),
+                                 ('owner', run, head, output, new_head))
+                audit = [set(row.split()) for row in (self.root / 'events.log').read_text(encoding='ascii').splitlines()]
+                self.assertTrue(any({'private', 'op=accept', 'subject=owner', f'target={run}',
+                                     'result=stale_revision'} <= row for row in audit))
+                self.assertTrue(any({'private', 'op=accept', 'result=forbidden'} <= row and
+                                    'subject=owner' not in row for row in audit))
+            finally:
+                gateway.shutdown()
+                worker.join(timeout=5)
+
     def test_owner_previews_saved_result_and_original_target_after_head_changes(self):
         old, wid, head, agent, original = self.edit_fixture()
         code = secrets.token_hex(32)
@@ -169,5 +232,6 @@ class Live(test_service.Service):
 
 if __name__ == '__main__':
     unittest.main(defaultTest=['Live.test_run_and_publications_match_cli',
+                               'Live.test_owner_accept_promotes_only_the_exact_preview',
                                'Live.test_owner_cancel_requires_origin_and_code_and_audits_stop',
                                'Live.test_owner_previews_saved_result_and_original_target_after_head_changes'])

@@ -23,6 +23,7 @@ pub(super) fn valid(command: &str) -> bool {
             id,
         ] => valid_id(id),
         ["run", wid, head, wall] => valid_id(wid) && valid_id(head) && bounded(wall, 5000),
+        ["accept", run, target, output] => [run, target, output].into_iter().all(|id| valid_id(id)),
         ["scope"] => true,
         _ => false,
     }
@@ -83,6 +84,7 @@ impl Controller {
             return Ok(store.request(data));
         }
         match command.split(' ').collect::<Vec<_>>().as_slice() {
+            ["accept", run, target, output] => self.accept(store, run, target, output),
             [op @ ("status-run" | "result" | "preview" | "cancel"), id] => Ok(self
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
@@ -165,6 +167,7 @@ impl Controller {
                     return deny(op, "forbidden");
                 }
                 ["preview", _] => return deny("preview", "forbidden"),
+                ["accept", ..] => return deny("accept", "forbidden"),
                 ["run", target, head, ms] if *target == wid => {
                     let state = store.state(wid)?;
                     if !state.known_head(head) {
@@ -204,6 +207,40 @@ impl Controller {
         }
         deny("unknown", "forbidden")
     }
+
+    fn accept(&self, store: &Store, run: &str, target: &str, output: &str) -> io::Result<String> {
+        let deny = |reason| Ok(store.denied("accept", Some(run), reason));
+        if self.quarantine {
+            return deny("enforcement_unavailable");
+        }
+        if self.active() {
+            return deny("busy");
+        }
+        let Some(("completed", Some(p))) = store.events.lookup(run, None)? else {
+            return deny("forbidden");
+        };
+        if p.output != output {
+            return deny("stale_revision");
+        }
+        let parent = store.state(&p.parent)?;
+        let response = store.promote(
+            &parent,
+            &p.child,
+            output,
+            Some(super::revision::Review {
+                run,
+                target,
+                checkpoint: &p.checkpoint,
+            }),
+        );
+        match response.as_deref() {
+            Ok("stale_revision\n") => deny("stale_revision"),
+            Ok("forbidden\n") => deny("forbidden"),
+            Err(_) => deny("enforcement_unavailable"),
+            Ok(_) => response,
+        }
+    }
+
     fn view(
         &self,
         store: &Store,

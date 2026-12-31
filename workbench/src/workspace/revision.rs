@@ -224,8 +224,15 @@ impl State {
 
 struct Promotion<'a> {
     child: &'a str,
+    review_run: Option<&'a str>,
     pending: import::Pending<'a>,
     baseline: BufReader<File>,
+}
+
+pub(super) struct Review<'a> {
+    pub run: &'a str,
+    pub target: &'a str,
+    pub checkpoint: &'a str,
 }
 
 impl Store {
@@ -270,8 +277,13 @@ impl Store {
         self.replace(state, input, rev, None)
     }
 
-    pub(super) fn promote(&self, parent: &State, args: &str) -> io::Result<String> {
-        let (child, rev) = args.split_once(' ').ok_or_else(corrupt)?;
+    pub(super) fn promote(
+        &self,
+        parent: &State,
+        child: &str,
+        rev: &str,
+        review: Option<Review<'_>>,
+    ) -> io::Result<String> {
         if child == parent.id || self.workspaces.join(child).symlink_metadata().is_err() {
             return Ok("forbidden\n".into());
         }
@@ -291,6 +303,14 @@ impl Store {
         if origin.head != head {
             return Err(corrupt());
         }
+        if let Some(review) = &review {
+            if origin.checkpoint != review.checkpoint {
+                return Err(corrupt());
+            }
+            if head != review.target {
+                return Ok("stale_revision\n".into());
+            }
+        }
         if head != parent.head || candidate != branch.head {
             return Ok("stale_revision\n".into());
         }
@@ -306,6 +326,7 @@ impl Store {
             rev,
             Some(Promotion {
                 child,
+                review_run: review.map(|review| review.run),
                 pending,
                 baseline,
             }),
@@ -350,6 +371,9 @@ impl Store {
             let mut details = format!(" input={} checkpoint={rev} backup={saved}", state.head);
             if op == "promote" {
                 details.push_str(&format!(" child={from}"));
+            }
+            if let Some(run) = promotion.as_ref().and_then(|plan| plan.review_run) {
+                details.push_str(&format!(" review_run={run}"));
             }
             self.events
                 .publication(op, id, &new, &details, &parent, || {

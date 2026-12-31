@@ -29,7 +29,7 @@ ASSETS = {
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 EVENT_FIELDS = set('''workspace seq time_ms request_id subject grant target op kind result
-    revision source parent checkpoint input backup child run job_id tool wall_ms start_request_id
+    revision source parent checkpoint input backup child run job_id review_run tool wall_ms start_request_id
     cause status output_revision verifier stream bytes truncated redacted'''.split())
 
 
@@ -68,6 +68,9 @@ def service(socket_path, key, command):
         raise Denied(403, 'forbidden')
     if raw == b'invalid_request\n':
         raise Denied(400, 'invalid_request')
+    for conflict in ('stale_revision', 'busy', 'commit_unknown'):
+        if raw == conflict.encode('ascii') + b'\n':
+            raise Denied(503 if conflict == 'commit_unknown' else 409, conflict)
     if raw == b'unauthenticated\n':
         raise Denied(503, 'service_denied')
     if not raw.endswith(b'\n'):
@@ -122,7 +125,7 @@ def timeline(rows, wid, after):
                 or not {'time_ms', 'request_id', 'subject', 'grant', 'op', 'kind', 'result'} <= fields.keys()
                 or fields['kind'] not in {'publication', 'decision', 'lifecycle', 'exit', 'output', 'verification'}
                 or (fields['kind'] == 'decision' and fields['result'] != 'accepted')
-                or ('run' in fields and not re.fullmatch(ID, fields['run']))):
+                or any(key in fields and not re.fullmatch(ID, fields[key]) for key in ('run', 'review_run'))):
             raise Unavailable()
         events.append({key: value for key, value in fields.items() if key in EVENT_FIELDS})
     cursor = after + len(events)
@@ -216,7 +219,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(403, {'error': 'forbidden'})
             return
         route = re.fullmatch(rf'/api/runs/({ID})/cancel', self.path)
-        if not route:
+        accept = re.fullmatch(rf'/api/runs/({ID})/accept/({ID})/({ID})', self.path)
+        if not (route or accept):
             self.send_error(405)
             return
         if not self.authorized(require_origin=True):
@@ -224,19 +228,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_all('Content-Length', []) not in ([], ['0']) or 'Transfer-Encoding' in self.headers:
             self.json_reply(400, {'error': 'invalid_request'})
             return
-        run = route[1]
         try:
-            rows = service(self.server.socket_path, self.server.owner_key, f'cancel {run}')
-            states = 'stopping|completed|failed|cancelled|timed_out|denied'
-            result = re.fullmatch(rf'status {run} ({states})', rows[0]) if len(rows) == 1 else None
-            if not result:
-                raise Unavailable()
+            if accept:
+                run, target, output = accept.groups()
+                rows = service(self.server.socket_path, self.server.owner_key, f'accept {run} {target} {output}')
+                workspaces = inventory(rows)['workspaces']
+                if len(workspaces) != 1 or workspaces[0]['head'] == target:
+                    raise Unavailable()
+                value = {'run': run, 'state': 'accepted', 'parent': workspaces[0]['id'],
+                         'head': workspaces[0]['head']}
+            else:
+                run = route[1]
+                rows = service(self.server.socket_path, self.server.owner_key, f'cancel {run}')
+                states = 'stopping|completed|failed|cancelled|timed_out|denied'
+                result = re.fullmatch(rf'status {run} ({states})', rows[0]) if len(rows) == 1 else None
+                if not result:
+                    raise Unavailable()
+                value = {'run': run, 'state': result[1]}
         except Denied as error:
             self.json_reply(error.status, {'error': error.code})
         except (OSError, UnicodeError, Unavailable):
             self.json_reply(503, {'error': 'unavailable'})
         else:
-            self.json_reply(200, {'run': run, 'state': result[1]})
+            self.json_reply(200, value)
 
     def do_GET(self):
         if self.headers.get_all('Host', []) != [self.server.host]:
