@@ -1,0 +1,195 @@
+//! Trusted owner management only. No payload or agent access to this store.
+use crate::{config::validate_root, import};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+const LIMIT: usize = 512;
+const STAGE: &str = ".import";
+pub const RESPONSE_LIMIT: usize = 128 * LIMIT + 16;
+
+fn valid_source(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn fresh_id() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+
+pub fn valid_command(command: &str) -> bool {
+    match command.split_once(' ') {
+        Some(("create", name)) => valid_source(name),
+        Some(("inspect", id)) => valid_id(id),
+        None => command == "list",
+        _ => false,
+    }
+}
+
+pub struct Store {
+    approved: HashMap<String, import::Source>,
+    workspaces: PathBuf,
+}
+
+fn corrupt() -> io::Error {
+    io::Error::other("invalid workspace store")
+}
+
+impl Store {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let workspaces = root.join("workspaces");
+        if !workspaces.try_exists()? {
+            import::private_dir(&workspaces)?;
+            File::open(root)?.sync_all()?;
+        }
+        validate_root(&workspaces)?;
+        // Only this service writes the private store. A crash before rename
+        // can leave the reserved staging directory, never a published ID.
+        let abandoned = workspaces.join(STAGE);
+        match abandoned.symlink_metadata() {
+            Ok(_) => {
+                validate_root(&abandoned)?;
+                fs::remove_dir_all(abandoned)?;
+                File::open(&workspaces)?.sync_all()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let mut approved = HashMap::new();
+        let registry = root.join("approved");
+        if validate_root(&registry).is_ok() {
+            for item in fs::read_dir(registry)? {
+                let item = item?;
+                if let Ok(name) = item.file_name().into_string()
+                    && valid_source(&name)
+                    && let Ok(source) = import::Source::register(root, item.path())
+                {
+                    approved.insert(name, source);
+                }
+            }
+        }
+        Ok(Self {
+            approved,
+            workspaces,
+        })
+    }
+
+    fn inspect(&self, id: &str) -> io::Result<String> {
+        let dir = self.workspaces.join(id);
+        validate_root(&dir)?;
+        validate_root(&dir.join("tree"))?;
+        let record = dir.join("receipt");
+        let meta = record.symlink_metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > 128 || meta.mode() & 0o777 != 0o600
+        {
+            return Err(corrupt());
+        }
+        let row = fs::read_to_string(record)?;
+        let fields: Vec<_> = row
+            .strip_suffix('\n')
+            .ok_or_else(corrupt)?
+            .split(' ')
+            .collect();
+        match fields.as_slice() {
+            ["workspace", wid, head, name]
+                if *wid == id && valid_id(head) && valid_source(name) =>
+            {
+                Ok(row)
+            }
+            _ => Err(corrupt()),
+        }
+    }
+
+    fn ids(&self) -> io::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.workspaces)? {
+            let id = entry?.file_name().into_string().map_err(|_| corrupt())?;
+            if !valid_id(&id) || ids.len() == LIMIT {
+                return Err(corrupt());
+            }
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    fn create(&self, name: &str, source: &import::Source) -> io::Result<String> {
+        let ids = self.ids()?;
+        let id = fresh_id()?;
+        if ids.len() == LIMIT || ids.contains(&id) {
+            return Err(corrupt());
+        }
+        let row = format!("workspace {id} {} {name}\n", fresh_id()?);
+        let parent = File::open(&self.workspaces)?;
+        let stage = self.workspaces.join(STAGE);
+        import::private_dir(&stage)?;
+        let publish = || {
+            let pending = source.copy(&stage.join("tree"))?;
+            let mut file = import::private_file(&stage.join("receipt"))?;
+            file.write_all(row.as_bytes())?;
+            file.sync_all()?;
+            File::open(&stage)?.sync_all()?;
+            pending.check()?;
+            fs::rename(&stage, self.workspaces.join(id))
+        };
+        if let Err(error) = publish() {
+            fs::remove_dir_all(stage)?;
+            return Err(error);
+        }
+        // Rename already committed the whole workspace. A failed durability
+        // barrier must not be reported as a rejection or retried blindly.
+        if parent.sync_all().is_err() {
+            return Ok("commit_unknown\n".into());
+        }
+        Ok(format!("{row}ok\n"))
+    }
+
+    fn perform(&self, command: &str) -> io::Result<String> {
+        validate_root(&self.workspaces)?;
+        match command.split_once(' ') {
+            Some(("create", name)) => {
+                let Some(source) = self.approved.get(name).filter(|s| s.check().is_ok()) else {
+                    return Ok("forbidden\n".into());
+                };
+                self.create(name, source)
+            }
+            Some(("inspect", id)) => {
+                if self.workspaces.join(id).symlink_metadata().is_err() {
+                    return Ok("forbidden\n".into());
+                }
+                Ok(format!("{}ok\n", self.inspect(id)?))
+            }
+            None if command == "list" => {
+                let mut result = String::new();
+                for id in self.ids()? {
+                    result.push_str(&self.inspect(&id)?);
+                }
+                result.push_str("ok\n");
+                Ok(result)
+            }
+            _ => Ok("invalid_request\n".into()),
+        }
+    }
+
+    pub fn request(&self, data: &[u8]) -> String {
+        match std::str::from_utf8(data) {
+            Ok(command) if valid_command(command) => self
+                .perform(command)
+                .unwrap_or_else(|_| "enforcement_unavailable\n".into()),
+            _ => "invalid_request\n".into(),
+        }
+    }
+}

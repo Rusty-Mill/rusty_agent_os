@@ -4,7 +4,7 @@ A portable, headless Rust operating system for resident and external agents.
 The kernel protects resources. Userspace understands agents.
 
 **Workbench bootstrap.** The Linux service has an owner-only management CLI.
-Agent workloads, managed workspaces, MCP and the browser console are not enabled.
+Owners can import and inspect managed copies. No workload execution, MCP or browser console.
 The native kernel is a parallel track, not a prerequisite for Workbench.
 
 ## Workbench · local service (#2041)
@@ -19,7 +19,8 @@ Tested on x86-64 Linux with rustc and Cargo 1.101.0, a system C linker, Bash
 and Python 3.14 (stdlib; use 3.11+). No external crates. From the repository
 root, use a short, executable temporary path on a trusted local filesystem.
 The following Bash example installs into a fresh user prefix, starts the
-foreground daemon, waits for readiness, queries it and stops it:
+foreground daemon, imports an approved sample twice, edits one copy, restarts
+with a new key and checks both IDs. Use a fresh directory for this example:
 
 ```bash
 (
@@ -33,16 +34,36 @@ foreground daemon, waits for readiness, queries it and stops it:
   cargo install --offline --locked --path workbench --root "$prefix"
   daemon="$prefix/bin/raosd"
   printf 'request_timeout_ms=1000\n' > "$run/workbench.conf"
+  mkdir -p "$run/approved/sample"
+  printf 'original\n' > "$run/approved/sample/note"
   unset owner_key
-  owner_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-  manage() { printf '%s\n' "$owner_key" | "$daemon" "$1" "$run"; }
-  coproc SERVICE { manage serve; }
-  pid=$SERVICE_PID
-  read -r ready <&"${SERVICE[0]}"
-  test "$ready" = ready
+  manage() { printf '%s\n' "$owner_key" | "$daemon" "$1" "$run" "${@:2}"; }
+  launch() {
+    owner_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+    coproc SERVICE { manage serve; }
+    pid=$SERVICE_PID
+    read -r ready <&"${SERVICE[0]}"
+    test "$ready" = ready
+  }
+  launch
   manage status  # running
+  first=$(manage create sample)
+  second=$(manage create sample)
+  read -r kind a rest <<< "$first"
+  read -r kind b rest <<< "$second"
+  test "$a" != "$b"
+  printf 'edited\n' > "$run/workspaces/$a/tree/note"
   manage stop    # stopping
   wait "$pid"    # verify exit, not just acknowledgment
+  launch
+  test "$(manage inspect "$a")" = "$first"
+  test "$(manage inspect "$b")" = "$second"
+  test "$(<"$run/workspaces/$a/tree/note")" = edited
+  test "$(<"$run/approved/sample/note")" = original
+  cmp "$run/approved/sample/note" "$run/workspaces/$b/tree/note"
+  manage list
+  manage stop
+  wait "$pid"
   printf 'Installation: %s · configuration: %s\n' "$prefix" "$run"
 )
 ```
@@ -59,15 +80,47 @@ the trusted controller until stop. No service manager or global install is requi
 - `serve` requires a private 0600 regular `workbench.conf` with just
   `request_timeout_ms=1000` (100–5000 ms, optional final LF). Invalid settings
   fail before listening. A duplicate bind fails without removing anything.
-  After an abnormal exit verify the old daemon is gone and use a fresh directory.
+  After abnormal exit, verify the daemon is gone and the stale socket belongs
+  to that instance before removing just the socket and restarting in place.
 - The only listener is `control.sock` (Unix stream, 0600). One request per
-  connection: key line, exact `status` or `stop` bytes, then write half-close.
-  Replies are LF-terminated `running`, `stopping`, `unauthenticated` or
-  `invalid_request`. Frames of 128 bytes or more and timed-out reads are dropped.
+  connection: key line, exact `status`, `stop` or workspace request bytes, then
+  write half-close. Service replies are LF-terminated `running`, `stopping`,
+  `unauthenticated` or `invalid_request`. Request frames of 128 bytes or more
+  and timed-out reads are dropped.
   The daemon handles one connection at a time; this is not flood protection.
 
+## Managed copies (#2042)
+
+Use the same owner key on stdin for `raosd create PRIVATE_DIR SOURCE`,
+`raosd list PRIVATE_DIR` and `raosd inspect PRIVATE_DIR ID`. Only the daemon
+reads or publishes workspace records. Wire commands are `create SOURCE`, `list`
+and `inspect ID`. Success returns `workspace ID INITIAL_HEAD SOURCE` lines
+(list sorted by ID) followed by `ok` on its own line, which the CLI strips.
+The two opaque IDs are 32 lowercase hex digits each. Denials include `forbidden`
+and `enforcement_unavailable`. After `commit_unknown`, timeout or disconnect,
+check `list` before retrying: every successful create makes a **new** copy.
+
+- Approval is an owner action **before startup**. Populate the dedicated 0700
+  `PRIVATE_DIR/approved/` directory only with approved, quiescent project trees.
+  Each immediate directory name is a source ID (1–32 ASCII letters, digits,
+  `_` or `-`), never a client-supplied path. No registry means no imports.
+  Source roots are pinned at startup and rechecked before publication.
+- Use x86-64 Linux with `/proc`, one trusted local mount, service-owned entries,
+  no group/other writes, links, special files, concurrent writers or submounts.
+  The daemon checks for changes during copying; this is not a live filesystem
+  snapshot. Allow one open descriptor per entry plus overhead. Limits: 8192
+  entries including root, depth 64, 64 MiB of regular file data per import,
+  512 workspaces. Lower host limits can refuse an import.
+- The daemon reserves `PRIVATE_DIR/workspaces/`, including `.import` for staging
+  (discarded on restart). It publishes a private receipt and independent `tree/`
+  together by rename. Copies preserve names, bytes and empty directories, not
+  permissions or extended metadata. Only the trusted owner may edit files under
+  `workspaces/ID/tree/`; never edit the store, receipts or approval policy while
+  running. Manual edits do not advance the import head. There is no history,
+  agent grant or event API here. Never run imported files as the service user.
+
 Run unit checks and the installed-binary acceptance suite (including unauthorized
-status/stop, bad configuration, disconnects, restart and socket cleanup):
+requests, unsafe imports, copy independence, restart and socket cleanup):
 
 ```sh
 cargo test --offline --locked --manifest-path workbench/Cargo.toml

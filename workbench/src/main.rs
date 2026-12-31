@@ -13,6 +13,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 mod config;
+mod import;
+mod workspace;
 
 struct OwnerKey([u8; 65]);
 
@@ -42,9 +44,9 @@ impl OwnerKey {
 
 // One frame per connection, delimited by a write half-close. Recompute the
 // remaining budget on every read so a trickle cannot renew the deadline.
-fn frame(stream: &mut UnixStream, budget: Duration) -> io::Result<Vec<u8>> {
+fn frame(stream: &mut UnixStream, budget: Duration, limit: usize) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + budget;
-    let mut data = [0; 128];
+    let mut data = vec![0; limit];
     let mut used = 0;
     while used < data.len() {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -54,23 +56,30 @@ fn frame(stream: &mut UnixStream, budget: Duration) -> io::Result<Vec<u8>> {
         stream.set_read_timeout(Some(left))?;
         let n = stream.read(&mut data[used..])?;
         if n == 0 {
-            return Ok(data[..used].to_vec());
+            data.truncate(used);
+            return Ok(data);
         }
         used += n;
     }
     Err(io::ErrorKind::InvalidData.into())
 }
 
-fn serve(path: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
+fn serve(root: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
+    let path = &root.join("control.sock");
+    // Serialize recovery and publication even if the socket name was lost.
+    let guard = fs::File::open(root)?;
+    guard.try_lock()?;
+    let store = workspace::Store::open(root)?;
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let bound = fs::symlink_metadata(path)?;
     writeln!(io::stdout(), "ready")?;
     loop {
         let (mut stream, _) = listener.accept()?;
-        let Ok(request) = frame(&mut stream, budget) else {
+        let Ok(request) = frame(&mut stream, budget, 128) else {
             continue;
         };
+        let result;
         let reply: &[u8] = match owner.authenticate(&request) {
             None => b"unauthenticated\n",
             Some(b"status") => b"running\n",
@@ -87,36 +96,72 @@ fn serve(path: &Path, budget: Duration, owner: OwnerKey) -> io::Result<()> {
                 let _ = stream.write_all(b"stopping\n");
                 return Ok(());
             }
-            _ => b"invalid_request\n",
+            Some(command) => {
+                result = store.request(command);
+                result.as_bytes()
+            }
         };
         // A disconnected client is not a listener failure.
-        let _ = stream.write_all(reply);
+        if stream.set_write_timeout(Some(budget)).is_ok() {
+            let _ = stream.write_all(reply);
+        }
     }
 }
 
 fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let usage = || io::Error::other("usage: raosd serve|status|stop PRIVATE_DIR");
+    let usage = || {
+        io::Error::other(
+            "usage: raosd serve|status|stop|list PRIVATE_DIR or raosd create|inspect PRIVATE_DIR ID",
+        )
+    };
     let op = args.next().ok_or_else(usage)?;
     let root = args.next().ok_or_else(usage)?;
-    if args.next().is_some() {
+    let target = args.next();
+    if args.next().is_some()
+        || target.is_some() != matches!(op.to_str(), Some("create" | "inspect"))
+    {
         return Err(usage());
     }
     let root = Path::new(&root);
     validate_root(root)?;
     let path = root.join("control.sock");
     match op.to_str() {
-        Some("serve") => serve(&path, timeout(root)?, OwnerKey::read()?),
-        Some(cmd @ ("status" | "stop")) => {
+        Some("serve") => serve(root, timeout(root)?, OwnerKey::read()?),
+        Some(cmd @ ("status" | "stop" | "list" | "create" | "inspect")) => {
+            let command = match target {
+                Some(id) => format!("{cmd} {}", id.to_str().ok_or_else(usage)?),
+                None => cmd.to_owned(),
+            };
+            if !matches!(cmd, "status" | "stop") && !workspace::valid_command(&command) {
+                return Err(usage());
+            }
             let key = OwnerKey::read()?;
             check_socket(&path)?;
             let mut stream = UnixStream::connect(path)?;
             stream.write_all(&key.0)?;
-            stream.write_all(cmd.as_bytes())?;
+            stream.write_all(command.as_bytes())?;
             stream.shutdown(Shutdown::Write)?;
-            let data = frame(&mut stream, Duration::from_secs(6))?;
+            let data = frame(
+                &mut stream,
+                Duration::from_secs(60),
+                workspace::RESPONSE_LIMIT,
+            )?;
             let reply = std::str::from_utf8(&data).unwrap_or_default();
             match (cmd, reply) {
+                ("create" | "list" | "inspect", response)
+                    if response == "ok\n" || response.ends_with("\nok\n") =>
+                {
+                    print!("{}", &response[..response.len() - 3]);
+                    Ok(())
+                }
+                (_, "forbidden\n") => Err(io::Error::other("forbidden")),
+                (_, "enforcement_unavailable\n") => {
+                    Err(io::Error::other("enforcement_unavailable"))
+                }
+                ("create", "commit_unknown\n") => {
+                    Err(io::Error::other("commit_unknown: list before retrying"))
+                }
                 ("status", "running\n") | ("stop", "stopping\n") => {
                     print!("{reply}");
                     Ok(())

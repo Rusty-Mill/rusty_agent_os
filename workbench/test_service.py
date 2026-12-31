@@ -34,8 +34,8 @@ class Service(unittest.TestCase):
         self.socket = self.root / "control.sock"
         self.key = secrets.token_hex(32).encode() + b"\n"
 
-    def command(self, op):
-        return subprocess.run([self.binary, op, self.root], input=self.key,
+    def command(self, op, *args):
+        return subprocess.run([self.binary, op, self.root, *args], input=self.key,
                               capture_output=True, timeout=5)
 
     def start(self):
@@ -67,6 +67,160 @@ class Service(unittest.TestCase):
             client.shutdown(socket.SHUT_WR)
             with client.makefile("rb") as response:
                 return response.read()
+
+    def sample(self):
+        approved = self.root / "approved"
+        approved.mkdir(mode=0o700)
+        source = approved / "sample"
+        source.mkdir(mode=0o700)
+        (source / "empty").mkdir(mode=0o700)
+        (source / "src").mkdir(mode=0o700)
+        (source / "src/data").write_bytes(b"original\x00")
+        (source / "src/data").chmod(0o600)
+        return source
+
+    def ok(self, *args):
+        result = self.command(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.decode()
+
+    def test_independent_imports_survive_restart(self):
+        source = self.sample()
+        old = self.start()
+        self.assertEqual(self.ok("list"), "")
+        first, second = [self.ok("create", "sample") for _ in range(2)]
+        copies = []
+        for row in (first, second):
+            self.assertRegex(row, r"^workspace [0-9a-f]{32} [0-9a-f]{32} sample\n$")
+            wid = row.split()[1]
+            self.assertEqual(self.ok("inspect", wid), row)
+            tree = self.root / "workspaces" / wid / "tree"
+            self.assertTrue((tree / "empty").is_dir())
+            copies.append(tree / "src/data")
+        original = source / "src/data"
+        self.assertEqual(len({p.stat().st_ino for p in [original, *copies]}), 3)
+        copies[0].write_bytes(b"edited")
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.assertNotEqual(self.command("list").returncode, 0)
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        self.assertEqual(self.ok("list"), "".join(sorted([first, second])))
+        for row in (first, second):
+            self.assertEqual(self.ok("inspect", row.split()[1]), row)
+        self.assertEqual(copies[0].read_bytes(), b"edited")
+        self.assertEqual(copies[1].read_bytes(), b"original\x00")
+        self.assertEqual(original.read_bytes(), b"original\x00")
+        self.ok("stop")
+
+    def test_import_admission_and_no_partial_copies(self):
+        source = self.sample()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret").write_bytes(b"private")
+        self.start()
+        for op in (b"list", b"create sample", b"inspect " + b"a" * 32):
+            self.assertEqual(self.request(b"x" * 64 + b"\n" + op), b"unauthenticated\n")
+        for name in ("outside", "../outside", "/outside", "sample/src", ".", "sample\nstop"):
+            self.assertNotEqual(self.command("create", name).returncode, 0)
+            self.assertIn(self.request(self.key + b"create " + name.encode()),
+                          (b"invalid_request\n", b"forbidden\n"))
+        self.assertEqual(self.request(self.key + b"inspect " + b"a" * 32), b"forbidden\n")
+        for kind in ("symlink", "directory", "hardlink", "fifo"):
+            entry = source / "src/bad"
+            if kind == "symlink":
+                entry.symlink_to(outside / "secret")
+            elif kind == "directory":
+                entry.symlink_to(outside)
+            elif kind == "hardlink":
+                os.link(outside / "secret", entry)
+            else:
+                os.mkfifo(entry)
+            self.assertNotEqual(self.command("create", "sample").returncode, 0)
+            entry.unlink()
+            self.assertEqual(self.ok("list"), "")
+            self.assertEqual(list((self.root / "workspaces").iterdir()), [])
+        self.assertEqual((outside / "secret").read_bytes(), b"private")
+        self.ok("create", "sample")
+
+    def test_only_roots_pinned_at_startup_are_approved(self):
+        source = self.sample()
+        approved = source.parent
+        (approved / "alias").symlink_to(source)
+        self.start()
+        (approved / "late").mkdir(mode=0o700)
+        source.rename(approved / "moved")
+        source.mkdir(mode=0o700)
+        for name in ("late", "alias", "moved", "sample"):
+            self.assertEqual(self.request(self.key + b"create " + name.encode()), b"forbidden\n")
+        self.assertEqual(self.ok("list"), "")
+        self.assertEqual(list((self.root / "workspaces").iterdir()), [])
+
+    def test_writable_by_others_not_accepted(self):
+        source = self.sample()
+        self.start()
+        for path in (source, source / "src", source / "src/data"):
+            original = path.stat().st_mode
+            path.chmod(original | 0o022)
+            self.assertNotEqual(self.command("create", "sample").returncode, 0)
+            path.chmod(original)
+        self.assertEqual(self.ok("list"), "")
+
+    def test_abandoned_stage_is_discarded_on_restart(self):
+        self.sample()
+        old = self.start()
+        row = self.ok("create", "sample")
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        abandoned = self.root / "workspaces/.import"
+        abandoned.mkdir(mode=0o700)
+        (abandoned / "tree").mkdir(mode=0o700)
+        (abandoned / "tree/partial").write_bytes(b"incomplete")
+        self.key = secrets.token_hex(32).encode() + b"\n"
+        self.start()
+        self.assertFalse(abandoned.exists())
+        self.assertEqual(self.ok("list"), row)
+        self.ok("create", "sample")
+
+    def test_startup_rejects_alias_without_binding(self):
+        source = self.sample()
+        (self.root / "workspaces").symlink_to(source)
+        self.assertNotEqual(self.command("serve").returncode, 0)
+        self.assertFalse(self.socket.exists())
+
+    def test_metadata_is_not_derived_from_workspace_contents(self):
+        source = self.sample()
+        (source / "receipt").write_bytes(b"forged\n")
+        (source / "receipt").chmod(0o600)
+        self.start()
+        row = self.ok("create", "sample")
+        wid = row.split()[1]
+        self.assertEqual(self.ok("inspect", wid), row)
+        private = self.root / "workspaces" / wid
+        receipt = private / "receipt"
+        receipt.unlink()
+        receipt.symlink_to(private / "tree/receipt")
+        for op in (("inspect", wid), ("list",)):
+            result = self.command(*op)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertNotIn(b"forged", result.stderr)
+
+    def test_oversize_input_leaves_no_staging_directory(self):
+        source = self.sample()
+        with (source / "src/data").open("wb") as file:
+            file.truncate(64 * 1024 * 1024 + 1)
+        self.start()
+        self.assertEqual(self.request(self.key + b"create sample"), b"enforcement_unavailable\n")
+        self.assertEqual(list((self.root / "workspaces").iterdir()), [])
+        self.assertEqual(self.ok("list"), "")
+
+    def test_cli_distinguishes_denial_from_unknown_outcome(self):
+        self.start()
+        result = self.command("create", "missing")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"forbidden", result.stderr)
+        self.assertEqual(result.stdout, b"")
 
     def test_unauthorized_clients_cannot_query_or_stop(self):
         process = self.start()
