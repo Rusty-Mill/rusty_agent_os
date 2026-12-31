@@ -60,7 +60,7 @@ class Package(unittest.TestCase):
                 subprocess.run(["tar", "-xf", archive, "-C", prefix], check=True)
                 files = {"bin/raosd", "bin/raos-edit", "mcp/adapter.py",
                          "console/serve.py", "console/index.html", "console/console.css",
-                         "console/console.mjs", "console/model.mjs"}
+                         "console/console.mjs", "console/model.mjs", "console/usage_receipt.py"}
                 self.assertEqual({str(p.relative_to(prefix)) for p in prefix.rglob("*")},
                                  files | {"bin", "mcp", "console"})
                 for path in prefix.rglob("*"):

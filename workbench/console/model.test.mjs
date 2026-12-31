@@ -12,6 +12,19 @@ const load = async () => {
 const wid = 'a'.repeat(32), run = 'b'.repeat(32), other = 'c'.repeat(32);
 const event = (seq, fields = {}) => ({workspace: wid, seq: String(seq), ...fields});
 
+test('external usage proof is separate from events and only for a current preview', async () => {
+  const {usageProof} = await load();
+  const preview = {parent_head: wid, target: wid, source_head: other, child_head: other,
+    changes: ['M src/main.rs'], independent: {diff: '-old\n+new', checks: {
+      before_build: 0, after_build: 0, tests: 0, before_usage: 1, after_usage: 1,
+      before_matches: true, after_matches: true}}};
+  assert.match(usageProof(preview), /cargo test.*exit 0/);
+  for (const change of [{parent_head: other}, {child_head: wid}, {rejected: true},
+    {changes: ['M note']}, {independent: undefined}]) {
+    assert.equal(usageProof({...preview, ...change}), null);
+  }
+});
+
 // Explicit offline fixture: these events are not a live job or stored by the console.
 test('one run identity joins inventory and timeline without treating output as state', async () => {
   const {applyPage, visibleRuns, visibleTimeline} = await load();
