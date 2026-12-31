@@ -1,6 +1,7 @@
 """Offline package acceptance. Use a short, private, executable TMPDIR."""
 
 from contextlib import contextmanager
+import json
 import os
 import secrets
 import selectors
@@ -8,6 +9,7 @@ import shutil
 from pathlib import Path
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -45,6 +47,27 @@ def service(prefix, state):
 
 
 class Package(unittest.TestCase):
+    def test_requires_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'release.tar'
+            result = subprocess.run(['python3', '-I', HERE / 'package.py', output],
+                                    env={k: v for k, v in os.environ.items() if k != 'RAOS_MILL_ARCHIVE'},
+                                    capture_output=True, timeout=90)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'--mill-archive', result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_wrong_source_is_not_published(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "release.tar"
+            result = subprocess.run(["python3", "-I", HERE / "package.py", output,
+                                     "--mill-archive", HERE / "Cargo.toml"],
+                                    capture_output=True, timeout=90)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"Wrong Rusty Mill archive", result.stderr)
+            self.assertFalse(output.exists())
+            self.assertFalse((output.parent / ".raos-native-build").exists())
+
     def test_offline_install(self):
         self.assertNotEqual(os.geteuid(), 0, "use a dedicated non-root account")
         self.addCleanup(os.umask, os.umask(0o077))
@@ -56,24 +79,44 @@ class Package(unittest.TestCase):
                 prefix.mkdir(mode=0o700)
                 builder = HERE / "package.py"
                 self.assertTrue(builder.is_file(), "missing offline package builder")
-                subprocess.run(["python3", "-I", builder, archive], check=True, timeout=120)
+                source = os.environ["RAOS_MILL_ARCHIVE"]
+                options = ["--mill-archive", source] if name == "stable" else []
+                subprocess.run(["python3", "-I", builder, archive, *options], check=True, timeout=180)
                 subprocess.run(["tar", "-xf", archive, "-C", prefix], check=True)
-                files = {"bin/raosd", "bin/raos-edit", "mcp/adapter.py",
+                files = {"bin/raos-mcp", "licenses/LICENSE-APACHE", "licenses/LICENSE-MIT",
+                         "bin/raosd", "bin/raos-edit", "mcp/adapter.py",
                          "console/serve.py", "console/index.html", "console/console.css",
                          "console/console.mjs", "console/model.mjs", "console/usage_receipt.py"}
                 self.assertEqual({str(p.relative_to(prefix)) for p in prefix.rglob("*")},
-                                 files | {"bin", "mcp", "console"})
+                                 files | {"bin", "mcp", "console", "licenses"})
                 for path in prefix.rglob("*"):
                     self.assertFalse(path.is_symlink())
                     binary = path.parent == prefix / "bin"
                     mode = 0o700 if binary or path.is_dir() else 0o600
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
-                    if not binary and path.is_file():
+                    if path.parent == prefix / "licenses":
+                        with tarfile.open(source) as upstream:
+                            self.assertEqual(path.read_bytes(), upstream.extractfile(path.name).read())
+                    elif not binary and path.is_file():
                         original = HERE / path.relative_to(prefix)
                         self.assertEqual(path.read_bytes(), original.read_bytes())
-            self.assertEqual((base / "stable.tar").read_bytes(),
-                             (base / "candidate.tar").read_bytes())
+            self.assertTrue((base / "stable.tar").read_bytes() ==
+                            (base / "candidate.tar").read_bytes(), "non-reproducible package")
             self.rehearse(base)
+
+    def check_scope(self, prefix, state, grant, wid, head):
+        requests = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25",
+             "capabilities": {}, "clientInfo": {"name": "package", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "scope", "arguments": {}}},
+        ]
+        data = "".join(json.dumps(dict(jsonrpc="2.0", **req)) + "\n" for req in requests)
+        result = subprocess.run([prefix / "bin/raos-mcp", prefix / "bin/raosd", state, grant],
+                                input=data, capture_output=True, text=True, timeout=10, check=True)
+        self.assertFalse(grant.read_text().strip() in result.stdout + result.stderr)
+        _, response = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(response["result"]["content"][0]["text"], f"scope {wid} {head} edit-note\n")
 
     def rehearse(self, base):
         stable, candidate = base / "stable", base / "candidate"
@@ -87,6 +130,13 @@ class Package(unittest.TestCase):
         with service(stable, state) as manage:
             row = manage("create", "sample")
             _, wid, head, _ = row.split()
+            grant = base / "grant"
+            grant.write_text(manage("grant", wid, "60") + "\n")
+            try:
+                self.check_scope(stable, state, grant, wid, head)
+            finally:
+                manage("revoke", wid)
+                grant.unlink()
             note = Path("workspaces") / wid / "tree/note"
             (state / note).write_text("retained\n")
             receipt = manage("snapshot", wid, head)

@@ -1,6 +1,7 @@
 """Shared SDK exercise for live.py and the controlled CLI fixture."""
 
 import asyncio
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,6 +13,16 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 ADAPTER = Path(__file__).with_name('adapter.py').resolve()
 TOOLS = {'scope', 'run', 'status-run', 'result', 'cancel'}
 ID = r'([a-f0-9]{32})'
+
+
+def server_argv(binary, root, key):
+    args = [str(binary), str(root), str(key)]
+    selected = os.environ.get('RAOS_MCP', str(Path(binary).with_name('raos-mcp')))
+    if selected == 'python':
+        return [sys.executable, '-I', '-S', str(ADAPTER), *args]
+    if not Path(selected).is_absolute():
+        raise ValueError('RAOS_MCP must be an absolute raos-mcp path or python')
+    return [str(Path(selected).resolve(strict=True)), *args]
 
 
 def check(condition, message):
@@ -50,8 +61,8 @@ async def wait(client, rid, expected):
 async def exercise(binary, root, key, revoke=None, *, profile='edit-note', flag=None):
     change = {'edit-note': 'M note', 'edit-usage': 'M src/main.rs', 'edit-comment': 'M src/main.rs',
               'edit-version': 'M src/main.rs', 'edit-pair': 'M src/config.rs\nM src/main.rs'}[profile]
-    server = StdioServerParameters(command=sys.executable,
-        args=['-I', '-S', str(ADAPTER), str(binary), str(root), str(key)])
+    command, *args = server_argv(binary, root, key)
+    server = StdioServerParameters(command=command, args=args)
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         await client.initialize()
         tools = (await client.list_tools()).tools

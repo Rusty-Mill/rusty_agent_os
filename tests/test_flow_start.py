@@ -1,5 +1,8 @@
 import importlib.util
 import io
+import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -25,6 +28,18 @@ class Start(unittest.TestCase):
                 self.assertEqual(flow.prepare.called, answer == 'BUILD\n')
                 self.assertEqual(web.called, answer == 'BUILD\n')
                 flow.decide.assert_not_called()
+
+    def test_missing_native_is_reported_before_owner_input(self):
+        script = Path(__file__).resolve().parents[1] / 'tools/flow/start.py'
+        flags = ('raosd', 'root', 'baseline', 'patchlab', 'assets', 'scratch', 'session',
+                 'workspace', 'allow')
+        cmd = [sys.executable, '-ISB', script, *('--' + key + '=unused' for key in flags)]
+        def launch(*args):
+            return subprocess.run([*cmd, *args], input=b'', env={'PATH': '/nonexistent'},
+                                  capture_output=True, timeout=5).stderr
+        self.assertIn(b'raos-patch-mcp', launch())
+        self.assertIn(b'unrecognized arguments', launch('--python'))
+        self.assertNotIn(b'raos-patch-mcp', launch('--python-mcp'))
 
     def test_timeout_revokes_without_building(self):
         spec = importlib.util.spec_from_file_location('start', Path(__file__).resolve().parents[1] / 'tools/flow/start.py')

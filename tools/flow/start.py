@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import sys
 
 
@@ -35,15 +36,18 @@ def run(args, tty, flow, inbox, review):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ('raosd', 'root', 'baseline', 'patchlab', 'assets', 'scratch', 'session'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--allow', required=True, action='append')
     parser.add_argument('--ttl', type=int, default=300)
+    parser.add_argument('--python-mcp', action='store_true', help='explicit legacy patch adapter')
     args = parser.parse_args()
     if os.getuid() == 0 or not 1 <= args.ttl <= 3600 or sys.stdin.isatty():
         parser.error('Use an unprivileged account, TTL 1..3600 and owner key via private stdin.')
+    if not args.python_mcp and not shutil.which('raos-patch-mcp'):
+        parser.error('Build raos-patch-mcp and add its bin directory to the trusted PATH.')
     os.umask(0o077)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from controller import Flow
@@ -73,7 +77,7 @@ def main():
                     baseline=args.baseline, allow=args.allow, patchlab=args.patchlab,
                     assets=args.assets, scratch=args.scratch, session=root / 'review')
         inbox = Inbox(baseline=args.baseline, allow=args.allow, target=flow.target,
-                      session=root / 'inbox', ttl=args.ttl)
+                      session=root / 'inbox', ttl=args.ttl, python_mcp=args.python_mcp)
         run(args, Terminal(), flow, inbox, Review)
 
 

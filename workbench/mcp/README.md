@@ -1,16 +1,24 @@
 # Local Workbench MCP adapter
 
-`adapter.py` is an external **client of the Rust service** and a stdio MCP
-server to a trusted local host. It uses Python 3.10+ standard library only;
-there is no listener, model call, or Python component in `raosd`.
+The [native server](../../docs/workbench/native-mcp.md) is a stdio MCP server
+and an external **client of the Rust service**. It opens no listener, makes
+no model call and requires no Python runtime.
 
 ## Host launch
 
-The trusted host starts one process per agent with pipes for stdin/stdout.
-Use absolute, protected paths. Example argv, from the repository root:
+Start one process per agent with pipes for stdin/stdout. Use absolute,
+protected paths in the [installed package](../../docs/workbench/package.md):
 
 ```sh
-python3 -I -S "$PWD/workbench/mcp/adapter.py" "$RAOSD" "$PRIVATE_DIR" "$AGENT_KEY_FILE"
+"$prefix/bin/raos-mcp" "$prefix/bin/raosd" "$PRIVATE_DIR" "$AGENT_KEY_FILE"
+```
+
+There is no automatic fallback. For an explicit rollback, close the old
+session, check outstanding runs, revoke the old grant, issue a fresh one and
+change the trusted host command to the Python reference (3.11+ stdlib):
+
+```sh
+python3 -I -S "$prefix/mcp/adapter.py" "$prefix/bin/raosd" "$PRIVATE_DIR" "$AGENT_KEY_FILE"
 ```
 
 The last argument is a **path**, never the key. Provision a distinct limited
@@ -80,9 +88,14 @@ no run was admitted.
 ## Tests (no model required)
 
 Use an existing test environment with the official Python `mcp` SDK (tested
-with 2.3.0), not the isolated `-S` interpreter used for the adapter itself.
+with 2.3.0). The SDK launcher defaults to `raos-mcp` beside `raosd`.
+The controlled and live fixtures create their own CLI in temporary directories,
+so point them at the trusted installed binary as shown below. A missing binary
+fails the test. Only `RAOS_MCP=python` selects the source reference adapter;
+use that explicit override to repeat either suite for rollback testing.
 
 ```sh
+export RAOS_MCP="$prefix/bin/raos-mcp"
 python -B workbench/mcp/test_adapter.py -v
 ```
 

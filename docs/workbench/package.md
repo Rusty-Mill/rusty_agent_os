@@ -10,24 +10,36 @@ No system install, service manager, network download or root action is needed.
 
 Use a trusted checkout, stock x86-64 GNU/Linux Rust and Cargo 1.101.0,
 system C linker, Python 3.11+ (stdlib), Bash and GNU tar. Use an absolute,
-short, private, executable `TMPDIR` on local storage. From the repository root:
+short, private, executable `TMPDIR` on local storage. First prepare the
+[pinned Rusty Mill archive](native-mcp.md#build-and-verify) there from a trusted
+local checkout. From the repository root:
 
 ```bash
 set -euo pipefail
 umask 077
 build=$(mktemp -d)
 archive="$build/workbench-linux-x86_64.tar"
-python3 -I workbench/package.py "$archive"
+export RAOS_MILL_ARCHIVE="$TMPDIR/source.tar"
+python3 -I workbench/package.py --mill-archive "$RAOS_MILL_ARCHIVE" "$archive"
 sha256sum "$archive"
 python3 -B workbench/test_package.py -v
 ```
+
+`--mill-archive` overrides `RAOS_MILL_ARCHIVE`. Missing or mismatched input
+fails the build; there is no download or Python-only package. The builder runs
+`tools/native-mcp/build.sh` and ships `bin/raos-mcp` plus the upstream
+`licenses/LICENSE-APACHE` and `licenses/LICENSE-MIT`, not the source tar.
 
 Each build uses a fresh target beside the output, locked offline Cargo release
 and an optimized panic-abort worker. Use a new archive name; publication needs
 hard links and refuses overwrite. The test compares two independent builds byte
 for byte, checks the payload and modes, then exercises both installations,
 restart, stopped backup, removal and restore. Reproduce with identical source,
-toolchain, linker, target and build settings; not across arbitrary distributions.
+toolchain, linker, target, build settings and **absolute output directory**.
+Cargo hashes external crate paths and compiled diagnostics may contain them.
+Build serially: the builder reserves `.raos-native-build` in that directory
+and refuses to reuse it. After interruption, check for active builds before
+moving any stale reservation aside. Do not use a sensitive path name.
 The binaries require a compatible GNU loader, glibc and libgcc_s. Build on a
 matching system if necessary. The destination needs no Rust, Node or MCP SDK.
 See [execution prerequisites](execution.md) and [run limits](runs.md), including
@@ -97,7 +109,9 @@ While running, launch the [console](../../workbench/console/README.md) via
 in the controller (foreground; Ctrl-C to close). Only use the displayed loopback
 address and code locally. Never forward, share or log them. The trusted
 [MCP host](../../workbench/mcp/README.md) uses stdio with argv
-`python3 -I -S "$prefix/mcp/adapter.py" "$prefix/bin/raosd" "$run" "$agent_key_file"`.
+`"$prefix/bin/raos-mcp" "$prefix/bin/raosd" "$run" "$agent_key_file"`.
+Startup failure is fatal. For an explicit [Python rollback](../../workbench/mcp/README.md#host-launch),
+close the client, reconcile outstanding jobs and rotate the grant first.
 Supply a fresh 0600 [limited grant file](runs.md) outside the release, state,
 workspaces and backups. Never give the adapter the owner key. Revoke and
 remove the file after use. Keep all credentials out of arguments and logs.

@@ -1,12 +1,15 @@
-# Native Workbench MCP adapter (opt-in)
+# Native Workbench MCP adapter
 
-A trusted local host may launch one `raos-mcp` per restricted agent instead
-of the [Python adapter](../../workbench/mcp/README.md). Nothing selects it
-by default. The daemon, worker and owner review flow are unchanged.
+The [offline package](package.md) ships `bin/raos-mcp` as its standard stdio
+server. Launch one process per restricted agent on the trusted host:
 
 ```sh
-"$RAOS_MCP" "$RAOSD" "$PRIVATE_DIR" "$AGENT_KEY_FILE"
+"$prefix/bin/raos-mcp" "$prefix/bin/raosd" "$PRIVATE_DIR" "$AGENT_KEY_FILE"
 ```
+
+If startup fails, stop and diagnose it. For an intentional rollback see the
+[Python reference command](../../workbench/mcp/README.md#host-launch).
+Neither adapter grants patch submission or owner operations.
 
 Use absolute, protected paths and pipes. Supply the **path** to a distinct
 limited grant, never an owner key. Keep the CLI, environment, grant and
@@ -48,10 +51,12 @@ source pin does not guarantee identical binary hashes across build paths.
 
 ```bash
 set -eo pipefail
+umask 077
 git -C "$MILL" archive 26a742a7268dc87f8b8abb0f7a96df31846cca10 \
   Cargo.toml LICENSE-APACHE LICENSE-MIT \
   crates/foundation/{rusty_base64,rusty_json,rusty_libc,rusty_rand,rusty_rsa,rusty_time} \
   crates/libs/protocol/{rusty_mcp_proto,rusty_mcp_server} > "$TMPDIR/source.tar"
+sha256sum "$TMPDIR/source.tar"  # a7aa31e45582fc96fb2081795f49dc9f2371cf00e8085ef58ef7f9850e46e763
 ```
 
 From the repository root on Linux as a non-root user, with Rust/Cargo
@@ -65,7 +70,10 @@ cargo build --locked --offline --release --manifest-path workbench/Cargo.toml
 python -B tools/native-mcp/verify.py "$TMPDIR/native/bin/raos-mcp" "$CARGO_TARGET_DIR/release/raosd"
 ```
 
-The runner substitutes only the launch command in the shared SDK exercise.
+For a packaged build, export `RAOS_MILL_ARCHIVE="$TMPDIR/source.tar"` and
+follow [package verification](package.md#build-and-verify). To test the installed
+pair, use `python -B tools/native-mcp/verify.py "$prefix/bin/raos-mcp" "$prefix/bin/raosd"`.
+The runner selects the supplied native executable through the shared SDK launcher.
 It checks the raw wire and exact catalogs, then exercises disposable real
 service and worker fixtures across all five grants, including cancellation,
 timeout, revocation and owner-only review. It uses local pipes, Unix sockets
