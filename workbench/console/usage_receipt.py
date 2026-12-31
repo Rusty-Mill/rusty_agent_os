@@ -1,4 +1,4 @@
-"""Owner-only binding for the fixed usage edit. Never execute or serve input bytes."""
+"""Owner-only binding for fixed usage and version edits. Never execute or serve input bytes."""
 import hashlib
 import io
 import json
@@ -86,12 +86,36 @@ def image(root, workspace, revision, head):
             tree[path] = take(int.from_bytes(take(4), 'little'))
 
 
-def expected(root, header):
+FLAGS = ('--version', '-V')
+ANCHOR = b'    let op = args.next().ok_or_else(usage)?;\n'
+
+
+def proposal(baseline, flag):
+    require(flag in FLAGS and baseline.get(MAIN))
+    main = baseline[MAIN]
+    require(main.count(ANCHOR) == 1)
+    addition = (
+        b'    if op == "' + flag.encode('ascii') + b'" && args.len() == 0 {\n'
+        b'        println!("raosd {}", env!("CARGO_PKG_VERSION"));\n'
+        b'        return Ok(());\n'
+        b'    }\n'
+    )
+    return baseline | {MAIN: main.replace(ANCHOR, ANCHOR + addition)}
+
+
+def expected(root, header, flag=None):
     require(re.fullmatch('preview' + ' [a-f0-9]{32}' * 9, header))
     _, run, parent, checkpoint, child, output, target, source, current, live = header.split()
     require(current == target and live == source)
     baseline = image(root, parent, checkpoint, target)
     candidate = image(root, child, output, source)
+    if flag is not None:
+        require(candidate == proposal(baseline, flag))
+        checks = dict(before_build=0, before_usage=1, before_selected=1, before_other=1,
+                      before_extra=1, before_matches=True, after_build=0, after_usage=1,
+                      after_selected=0, after_other=1, after_extra=1, after_matches=True)
+        return dict(verified=True, flag=flag, checks=checks, baseline_sha256=digest(baseline),
+                    candidate_sha256=digest(candidate))
     main = baseline.get(MAIN)
     require(main and main.count(USAGE) == 1 and TITLE not in main and LINE in main.split(b'\n'))
     require(candidate == baseline | {MAIN: main.replace(LINE, NEW_LINE)})
@@ -105,14 +129,18 @@ def encode(header, report):
 
 
 def attach(folder, root, rows, preview):
-    if folder is None or rows[1:] != ['M src/main.rs']:
+    flag = preview.get('flag')
+    changes = ['M src/main.rs'] + (['version ' + flag] if flag is not None else [])
+    if folder is None or rows[1:] != changes:
         return
     try:
         private(folder, root)
         saved = read(folder / (preview['run'] + '.json'), 0o600, 1024)
-        result = expected(root, rows[0])
+        result = expected(root, rows[0], flag)
         # Byte equality rejects unknown fields, duplicate keys and wrong JSON types.
         if saved == encode(rows[0], result):
-            preview['independent'] = dict(result, diff=(b'-' + LINE + b'\n+' + NEW_LINE).decode('ascii'))
+            if flag is None:
+                result['diff'] = (b'-' + LINE + b'\n+' + NEW_LINE).decode('ascii')
+            preview['independent'] = result
     except (OSError, RuntimeError, ValueError):
         pass  # Optional evidence never replaces or blocks the daemon preview.

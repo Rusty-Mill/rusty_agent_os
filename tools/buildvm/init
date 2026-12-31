@@ -1,0 +1,21 @@
+#!/bin/busybox sh
+export PATH=/rust/bin:/usr/bin:/bin
+/bin/busybox --install -s /bin
+set -e
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t tmpfs -o size=768m,nosuid,nodev tmpfs /tmp
+mkdir /tmp/build
+chown 1000:1000 /tmp/build
+chmod 700 /tmp/build
+cd /tmp/build
+umask 077
+export HOME=$PWD TMPDIR=$PWD CARGO_HOME=$PWD/cargo CARGO_TARGET_DIR=$PWD/out
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_TERM_COLOR=never NO_COLOR=1
+ulimit -c 0
+status=0
+drop --reuid=1000 --regid=1000 --clear-groups --bounding-set=-all --no-new-privs python3 -I -u /exercise.py </dev/null || status=$?
+echo "guest process status $status"
+poweroff -f

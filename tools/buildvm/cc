@@ -1,0 +1,16 @@
+#!/usr/bin/python3 -I
+# Guest-only adapter for the pinned rustc GNU cc link line (not a C compiler).
+import os
+import sys
+
+ld = '/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld'
+args = [ld, '-flavor', 'gnu', '-dynamic-linker', '/lib64/ld-linux-x86-64.so.2',
+        '/lib64/Scrt1.o', '/lib64/crti.o', '-L/lib64']
+for arg in sys.argv[1:]:
+    if arg.startswith('-Wl,'):
+        args.extend(arg[4:].split(','))
+    elif arg in ('-lc', '-lm', '-lgcc_s'):
+        args.append('-l:lib' + arg[2:] + ('.so.1' if arg == '-lgcc_s' else '.so.6'))
+    elif arg not in ('-lpthread', '-lrt', '-ldl', '-lutil', '-m64', '-nodefaultlibs', '-fuse-ld=lld') and not arg.startswith('-B/'):
+        args.append(arg)
+os.execv(ld, args + ['/lib64/crtn.o'])

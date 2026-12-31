@@ -47,8 +47,11 @@ new owner key, stop and relaunch the console with that key.
   unsaved live changes. Single-file changes are `M note` (`edit-note`)
   or `M src/main.rs` (`edit-usage`, `edit-comment` or `edit-version`).
   For `edit-version`, the page renders the fixed Rust insertion as text from
-  the selected flag (`--version` or `-V`). It is marked unverified; a usage
-  receipt cannot establish that a version change works. `edit-pair` shows
+  the selected flag (`--version` or `-V`). It stays unverified unless the
+  [version verifier](../../docs/workbench/verify-version.md#owner-preview)
+  supplies matching evidence via `--receipts DIR`. Reopen the preview to see
+  the candidate digest and before/after build and CLI exits, not a test-suite
+  result. Usage and version receipts are not interchangeable. `edit-pair` shows
   both additions: above `pub fn validate_root` in `src/config.rs` and above
   `fn main` in `src/main.rs`. Accept or reject **both files** in one decision.
   No arbitrary file contents are served. [Comment previews](../../docs/workbench/comment.md)

@@ -32,10 +32,10 @@ p, dd, li {overflow-wrap: anywhere}
 code, dd {font-family: ui-monospace, monospace}
 dt {font-size: .84rem; margin-top: .7rem}
 dd {margin: 0}
-#usage-proof pre {white-space: pre-wrap; overflow-wrap: anywhere}
-#usage-proof h3 {color: var(--accent)}
+.owner-proof pre {white-space: pre-wrap; overflow-wrap: anywhere}
+.owner-proof h3 {color: var(--accent)}
 @media (min-width: 900px) {
-  #review-details:has(#usage-proof) dl {display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem}
-  #review-details:has(#usage-proof) dt {margin: 0}
+  #review-details:has(.owner-proof) dl {display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem}
+  #review-details:has(.owner-proof) dt {margin: 0}
 }
 @media (max-width: 720px) {.frame {grid-template-columns: 1fr} aside {border-left: 0; border-top: 1px solid var(--line)}}

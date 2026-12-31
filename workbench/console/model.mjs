@@ -90,11 +90,38 @@ export function versionReview({flag}, tool) {
   };
 }
 
-export function usageProof(preview) {
-  const proof = preview.independent;
-  if (!proof || preview.flag !== undefined || preview.added !== undefined || preview.rejected || preview.parent_head !== preview.target ||
-      preview.child_head !== preview.source_head || preview.changes.length !== 1 ||
+function currentProof(preview) {
+  if (preview.added !== undefined || preview.pair !== undefined || preview.rejected ||
+      !preview.target || !preview.source_head || preview.parent_head !== preview.target ||
+      preview.child_head !== preview.source_head || preview.changes?.length !== 1 ||
       preview.changes[0] !== 'M src/main.rs') return null;
+  return preview.independent;
+}
+
+export function versionProof(preview) {
+  const proof = currentProof(preview);
+  const {flag} = preview;
+  if (!['--version', '-V'].includes(flag) || proof?.flag !== flag || proof.verified !== true ||
+      proof.diff !== undefined || !/^[a-f0-9]{64}$/.test(proof.baseline_sha256) ||
+      !/^[a-f0-9]{64}$/.test(proof.candidate_sha256)) return null;
+  const c = proof.checks;
+  const expected = {before_build: 0, after_build: 0, before_usage: 1, after_usage: 1,
+    before_selected: 1, after_selected: 0, before_other: 1, after_other: 1,
+    before_extra: 1, after_extra: 1, before_matches: true, after_matches: true};
+  if (!c || Object.keys(c).length !== Object.keys(expected).length ||
+      Object.entries(expected).some(([key, value]) => c[key] !== value)) return null;
+  const other = flag === '-V' ? '--version' : '-V';
+  return `Before/after · offline cargo build: exit ${c.before_build}/${c.after_build}. ` +
+    `${flag}: exit ${c.before_selected}/${c.after_selected}. ` +
+    `${other}: exit ${c.before_other}/${c.after_other}. ` +
+    `${flag} with extra argument: exit ${c.before_extra}/${c.after_extra}. ` +
+    `No-argument usage: exit ${c.before_usage}/${c.after_usage}. Output matched.`;
+}
+
+export function usageProof(preview) {
+  const proof = currentProof(preview);
+  if (!proof || preview.flag !== undefined || proof.flag !== undefined ||
+      typeof proof.diff !== 'string' || proof.checks?.tests !== 0) return null;
   const c = proof.checks;
   return `Offline cargo build (before/after): exit ${c.before_build}/${c.after_build}. ` +
     `Usage matched (expected exit 1): ${c.before_usage}/${c.after_usage}. ` +
