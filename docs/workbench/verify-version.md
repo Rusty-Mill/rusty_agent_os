@@ -1,9 +1,9 @@
 # Independently verify a Workbench version proposal
 
 Use the **trusted checkout**, never a verifier, toolchain or setting from the
-candidate. This is a local test report only. It neither contacts the service
-nor approves, promotes, installs or signs anything. There is no `--review`
-mode or version receipt consumer here. The [usage verifier](verify.md) is separate.
+candidate. This local check neither contacts the service nor approves,
+promotes, installs or signs anything. Optional `--review` saves evidence
+for the owner console. The [usage verifier](verify.md) is separate.
 
 Run as a non-root Linux user with Python 3.11+, a trusted installed Rust
 toolchain (Cargo and rustc together on an absolute PATH), and a system linker.
@@ -57,8 +57,39 @@ flag and the two full trees by `baseline_sha256` and `candidate_sha256` using
 [the usage verifier’s digest format](verify.md). These are content identifiers,
 not a run binding or proof about a later head. No logs or paths are included.
 
+## Owner preview
+
+Use the same trusted release for the verifier and console. Follow the
+[owner receipt precautions](verify.md#owner-preview): canonical absolute paths,
+private 0700 receipt directory outside the service root and inputs, no other
+writers or untrusted same-UID processes. With `$base` and `$flag` as above,
+`$run` the service directory and `$id` the completed run ID, in trusted Bash:
+
+```bash
+set +ax
+receipts=$(mktemp -d) || exit 1
+preview=$(printf '%s\n' "$owner_key" | raosd preview "$run" "$id") || exit 1
+header=${preview%%$'\n'*}
+[[ ${preview#*$'\n'} == $'M src/main.rs\nversion '"$flag" ]] || exit 1
+read -r tag rid parent checkpoint child rest <<<"$header"
+[[ $tag == preview && $rid == "$id" && $child =~ ^[a-f0-9]{32}$ ]] || exit 1
+python3 -IB workbench/verify_version.py "$base" "$run/workspaces/$child/tree" "$flag" \
+  --review "$receipts" "$header" || exit 1
+printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" --receipts "$receipts"
+```
+
+Only success publishes `<run-id>.json` (0600, no replacement). Reopen **Preview
+saved result**. The console independently compares the complete preview header,
+including checkpoint, output, target and heads, and reconstructs the exact edit
+and both full tree digests from the saved images. Wrong flags, usage receipts,
+stale heads, rejected runs and missing or invalid evidence cannot produce a pass.
+The panel shows before/after exits and the candidate digest, not `cargo test`,
+a daemon attestation or a guarantee about unsaved edits. No browser action
+starts a build or changes decision policy.
+
 Repeat the positive and refusal checks from the trusted repository root:
 
 ```bash
 python3 -IB workbench/test_verify_version.py -v
+python3 -IB workbench/test_review.py -v
 ```

@@ -332,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('private_dir', type=Path)
-    parser.add_argument('--receipts', type=Path, help='private external usage verifier directory')
+    parser.add_argument('--receipts', type=Path, help='private external usage or version verifier directory')
     args = parser.parse_args()
     key = sys.stdin.buffer.read(66)
     code = secrets.token_hex(32)

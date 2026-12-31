@@ -1,4 +1,4 @@
-import {applyPage, pairReview, usageProof, versionReview, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
+import {applyPage, pairReview, usageProof, versionProof, versionReview, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
 
 const $ = id => document.getElementById(id);
 const views = [...document.querySelectorAll('[data-view]')];
@@ -20,7 +20,7 @@ function checkPreviewHeads() {
   // Latch the warning; polling must never replace or revalidate a preview.
   watchedHeads = null;
   const panel = $('review-details');
-  $('usage-proof')?.remove();
+  document.querySelector('#review-details .owner-proof')?.remove();
   panel.querySelectorAll('button').forEach(button => { button.disabled = true; });
   panel.querySelector('p').textContent =
     'Stale: a different workspace head was observed. This does not check live edits.';
@@ -194,7 +194,7 @@ function render() {
     Workspace: w.id, Source: w.source, 'Current head': w.head,
     ...(run && {Run: run.id, State: run.state, Principal: run.subject, Grant: run.grant,
       Tool: run.tool, 'Input revision': run.revision, 'Output revision': run.output,
-      ...(run.tool === 'edit-usage' && !run.verification && !run.verifier
+      ...(['edit-usage', 'edit-version'].includes(run.tool) && !run.verification && !run.verifier
         ? {'Daemon verification': 'No verification event loaded. See preview for independent checks.'}
         : {Verification: run.verification, Verifier: run.verifier})}),
   })) {
@@ -375,7 +375,7 @@ function decisionButton(preview, decision, pair) {
         : 'Rejected. No workspace changed.';
     } catch (error) {
       if (decisionRequests.get(run) !== controller) return;
-      if (button.isConnected) $('usage-proof')?.remove();
+      if (button.isConnected) document.querySelector('#review-details .owner-proof')?.remove();
       if (error.message === 'unauthenticated') {
         lock('Browser authentication denied.', true);
         return;
@@ -430,8 +430,10 @@ $('preview-run').addEventListener('click', async () => {
         : 'Workspace heads matched when previewed. This does not check live edits.'),
       el('h3', 'Changed paths'), changes);
     const pair = pairReview(result);
+    const summary = version ? versionProof(result) : usageProof(result);
     if (version) {
-      panel.append(el('h3', version.label), el('pre', version.code), el('p', version.status));
+      panel.append(el('h3', version.label), el('pre', version.code));
+      if (!summary) panel.append(el('p', version.status));
     } else if (pair) {
       for (const [label, line] of pair.lines) panel.append(el('h3', label), el('pre', line));
       panel.append(el('p', 'One decision covers both files. No build or test evidence for these comments.'));
@@ -442,14 +444,14 @@ $('preview-run').addEventListener('click', async () => {
     if (result.rejected) {
       panel.append(el('p', 'This exact saved result was previously rejected.'));
     } else if (!stale) {
-      const summary = usageProof(result);
       if (summary) {
         const proof = el('section');
-        proof.id = 'usage-proof';
+        proof.id = version ? 'version-proof' : 'usage-proof';
+        proof.className = 'owner-proof';
         proof.append(el('h3', 'Independent owner verification · passed'),
           el('p', `Run ${result.run} · External verifier, not a daemon attestation.`),
           el('p', summary),
-          el('pre', result.independent.diff),
+          ...(version ? [] : [el('pre', result.independent.diff)]),
           el('p', `Candidate SHA-256: ${result.independent.candidate_sha256}`));
         panel.append(proof);
       }

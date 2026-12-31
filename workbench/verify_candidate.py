@@ -51,16 +51,22 @@ def snapshot(fd, expected=None, prefix=Path()):
     return tree
 
 
-def verify_review(source, candidate, folder, header, report):
+def require_binding(receipt, binding):
+    if binding is not None:
+        for key in ('baseline_sha256', 'candidate_sha256'):
+            require(receipt[key] == binding[key])
+
+
+def verify_review(source, candidate, folder, header, report, verifier, flag=None):
     require(len(candidate.parents) >= 3 and candidate == candidate.resolve(strict=True))
     root = candidate.parents[2]
     private(folder, root)
     trusted = source.resolve(strict=True)
     require(not trusted.is_relative_to(root / 'workspaces') and not folder.is_relative_to(trusted))
-    binding = expected(root, header)
+    binding = expected(root, header, flag)
     _, run, _, _, child, *_ = header.split()
     require(candidate == root / 'workspaces' / child / 'tree')
-    verify(source, candidate, report, binding)
+    verifier(source, candidate, report, binding)
     private(folder, root)
     payload = encode(header, dict(report, verified=True))
     require(payload == encode(header, binding))
@@ -123,9 +129,7 @@ def verify(source, candidate, receipt, binding=None):
         require(snapshot(fd, changed) == changed)
     receipt['candidate_sha256'] = digest(changed)
     receipt['baseline_sha256'] = digest(baseline)
-    if binding is not None:
-        for key in ('baseline_sha256', 'candidate_sha256'):
-            require(receipt[key] == binding[key])
+    require_binding(receipt, binding)
     with tempfile.TemporaryDirectory(dir=temp) as name:
         scratch = Path(name).resolve()
         for parent in scratch.parents:
@@ -141,7 +145,7 @@ if __name__ == '__main__':
         require(len(sys.argv) == 3 or (len(sys.argv) == 6 and sys.argv[3] == '--review'))
         source, candidate = map(Path, sys.argv[1:3])
         if len(sys.argv) == 6:
-            verify_review(source, candidate, Path(sys.argv[4]), sys.argv[5], result)
+            verify_review(source, candidate, Path(sys.argv[4]), sys.argv[5], result, verify)
         else:
             verify(source, candidate, result)
         result['verified'] = True

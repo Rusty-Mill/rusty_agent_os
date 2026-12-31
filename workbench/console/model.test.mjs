@@ -35,6 +35,32 @@ test('version review shows only the selected Rust insertion, never usage evidenc
   }
 });
 
+test('version proof binds selected and unchanged exits, never a usage test', async () => {
+  const {versionProof, usageProof} = await load();
+  for (const flag of ['--version', '-V']) {
+    const checks = {before_build: 0, after_build: 0, before_usage: 1, after_usage: 1,
+      before_selected: 1, after_selected: 0, before_other: 1, after_other: 1,
+      before_extra: 1, after_extra: 1, before_matches: true, after_matches: true};
+    const independent = {flag, verified: true, checks,
+      baseline_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64)};
+    const preview = {parent_head: wid, target: wid, source_head: other, child_head: other,
+      changes: ['M src/main.rs'], flag, independent};
+    const text = versionProof(preview);
+    assert.ok(text.includes(`${flag}: exit 1/0`));
+    assert.match(text, /usage: exit 1\/1/);
+    assert.doesNotMatch(text, /cargo test/);
+    assert.equal(usageProof({...preview, flag: undefined}), null);
+    for (const bad of [{parent_head: other}, {child_head: wid}, {rejected: true},
+      {flag: flag === '-V' ? '--version' : '-V'}, {changes: ['M note']}]) {
+      assert.equal(versionProof({...preview, ...bad}), null);
+    }
+    for (const bad of [{flag: undefined}, {verified: false}, {candidate_sha256: ''},
+      {checks: {...checks, tests: 0}}, {checks: {...checks, after_selected: false}}]) {
+      assert.equal(versionProof({...preview, independent: {...independent, ...bad}}), null);
+    }
+  }
+});
+
 test('pair review labels each untrusted addition and decides both together', async () => {
   const {pairReview, usageProof} = await load();
   const pair = {config: '// Workbench: Checks the root.', main: '// Workbench: Handles requests.'};

@@ -1,5 +1,6 @@
 """Evidence only: check one proposed raosd version switch against trusted source."""
 
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,8 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from verify_candidate import MAIN, USAGE, digest, directory, require, snapshot
-
-
-FLAGS = ('--version', '-V')
-ANCHOR = b'    let op = args.next().ok_or_else(usage)?;\n'
+from verify_candidate import directory, require_binding, snapshot, verify_review
+from usage_receipt import FLAGS, MAIN, USAGE, digest, proposal, require
 
 
 def trusted_package(baseline):
@@ -29,18 +27,6 @@ def trusted_package(baseline):
     require(package == {path: data for path, data in baseline.items()
                         if path.parts[0] in ('Cargo.toml', 'Cargo.lock', 'src')})
     return package
-
-
-def proposal(baseline, flag):
-    main = baseline[MAIN]
-    require(main.count(ANCHOR) == 1)
-    addition = (
-        b'    if op == "' + flag.encode('ascii') + b'" && args.len() == 0 {\n'
-        b'        println!("raosd {}", env!("CARGO_PKG_VERSION"));\n'
-        b'        return Ok(());\n'
-        b'    }\n'
-    )
-    return baseline | {MAIN: main.replace(ANCHOR, ANCHOR + addition)}
 
 
 def exercise(root, tree, flag, version, checks, before=None):
@@ -87,7 +73,7 @@ def exercise(root, tree, flag, version, checks, before=None):
     return usage
 
 
-def verify(source, candidate, flag, report):
+def verify(source, candidate, report, binding=None, *, flag):
     require(flag in FLAGS)
     temp = Path(os.environ.get('TMPDIR', '/tmp')).resolve(strict=True)
     for tree in (source, candidate):
@@ -102,6 +88,7 @@ def verify(source, candidate, flag, report):
     manifest = tomllib.loads(package[Path('Cargo.toml')].decode())
     version = b'raosd ' + manifest['package']['version'].encode('ascii') + b'\n'
     report.update(flag=flag, baseline_sha256=digest(baseline), candidate_sha256=digest(changed))
+    require_binding(report, binding)
     with tempfile.TemporaryDirectory(dir=temp) as name:
         scratch = Path(name)
         for parent in scratch.parents:
@@ -114,8 +101,15 @@ def verify(source, candidate, flag, report):
 if __name__ == '__main__':
     result = {'verified': False, 'checks': {}}
     try:
-        require(len(sys.argv) == 4)
-        verify(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], result)
+        require(len(sys.argv) == 4 or (len(sys.argv) == 7 and sys.argv[4] == '--review'))
+        source, candidate = map(Path, sys.argv[1:3])
+        flag = sys.argv[3]
+        require(flag in FLAGS)
+        if len(sys.argv) == 7:
+            verify_review(source, candidate, Path(sys.argv[5]), sys.argv[6], result,
+                          partial(verify, flag=flag), flag)
+        else:
+            verify(source, candidate, result, flag=flag)
         result['verified'] = True
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired):
