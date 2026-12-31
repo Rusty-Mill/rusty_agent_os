@@ -10,7 +10,6 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'workbench/mcp'))
 import adapter as reference
 import live
-import smoke
 import test_adapter
 
 
@@ -111,13 +110,6 @@ class Daemon(live.Live):
 if __name__ == '__main__':
     adapter = Path(sys.argv.pop(1)).resolve(strict=True)
     daemon = Path(sys.argv.pop(1)).resolve(strict=True)
-    parameters = smoke.StdioServerParameters
-
-    def native_parameters(*, command, args):
-        assert args[:3] == ['-I', '-S', str(smoke.ADAPTER)]
-        return parameters(command=str(adapter), args=args[3:])
-
-    # Only replace the launch argv. Keep the SDK, pipes and all checks real.
-    with patch.object(smoke, 'StdioServerParameters', native_parameters):
+    with patch.dict(os.environ, RAOS_MCP=str(adapter)):
         cases = ('no_owner_fallback', 'stdio', 'usage', 'comment', 'pair', 'version')
         unittest.main(defaultTest=['Native', *('Daemon.test_' + c for c in cases)], verbosity=2)

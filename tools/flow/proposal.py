@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -127,7 +128,8 @@ def snapshot(base):
 
 
 class Inbox:
-    def __init__(self, *, baseline: Path, allow: list[str], target: str, session: Path, ttl: int):
+    def __init__(self, *, baseline: Path, allow: list[str], target: str, session: Path, ttl: int,
+                 python_mcp: bool = False):
         self.base = baseline.absolute()
         self.session = session.absolute()
         require(type(target) is str and re.fullmatch('[a-f0-9]{32}', target))
@@ -146,13 +148,21 @@ class Inbox:
             require(re.fullmatch(r'src/[^/]+\.rs', path))
             require(path.lower() not in ('src/tests.rs', 'src/build.rs'))
             self.files[path] = self.original[path]
+        require(type(python_mcp) is bool)
+        directory = Path(__file__).resolve().parent
+        if python_mcp:
+            self.adapter = [sys.executable, '-ISB', str(directory / 'mcp_patch.py')]
+        else:
+            binary = shutil.which('raos-patch-mcp')
+            if not binary:
+                raise FileNotFoundError('raos-patch-mcp not found on trusted PATH')
+            self.adapter = [os.path.abspath(binary), sys.executable, str(directory / 'bridge.py')]
         self.expires = time.monotonic() + ttl
         self.grant = save(self.session, dict(target=target, files=self.files, expires=self.expires))
 
     @property
     def command(self) -> list[str]:
-        script = Path(__file__).resolve().with_name('mcp_patch.py')
-        return [sys.executable, '-ISB', str(script), str(self.grant)]
+        return [*self.adapter, str(self.grant)]
 
     def receive(self, timeout: int) -> bytes:
         deadline = time.monotonic() + timeout

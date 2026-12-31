@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/flow'))
 from proposal import Inbox
@@ -37,6 +38,8 @@ async def call(sdk, name, args, denied=False):
 
 
 class Proposal(unittest.IsolatedAsyncioTestCase):
+    python_mcp = True
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -49,13 +52,23 @@ class Proposal(unittest.IsolatedAsyncioTestCase):
 
     def inbox(self, ttl=30, allow=None):
         box = Inbox(baseline=self.base, session=self.session, ttl=ttl,
-                    allow=[PATH] if allow is None else allow, target=TARGET)
+                    allow=[PATH] if allow is None else allow, target=TARGET, python_mcp=self.python_mcp)
         self.addCleanup(box.close)
         return box
 
+    def test_native_default_never_falls_back(self):
+        with unittest.mock.patch.dict(os.environ, PATH=str(self.session)):
+            with self.assertRaises(FileNotFoundError):
+                Inbox(baseline=self.base, session=self.session, ttl=30,
+                      allow=[PATH], target=TARGET)
+        self.assertFalse(any(self.session.iterdir()))
+
     async def test_sdk_to_patchlab(self):
         box = self.inbox()
-        self.assertEqual(box.command[1], '-ISB')
+        if self.python_mcp:
+            self.assertEqual(box.command[1], '-ISB')
+        else:
+            self.assertEqual(Path(box.command[0]).name, 'raos-patch-mcp')
         async with client(box) as sdk:
             self.assertEqual({t.name for t in (await sdk.list_tools()).tools},
                              {'scope', 'read', 'propose'})
@@ -140,7 +153,8 @@ class Proposal(unittest.IsolatedAsyncioTestCase):
         for path in ('Cargo.toml', 'src/../src/main.rs', '/etc/passwd'):
             invalid.append(('read', dict(path=path)))
             invalid.append(('propose', dict(ARGS, edits=[dict(EDIT, path=path)])))
-        for extra in [dict(offset=-1), dict(length=True), dict(length=16385), dict(extra=0)]:
+        for extra in [dict(offset=-1), dict(length=True), dict(length=1.0),
+                      dict(length=16385), dict(extra=0)]:
             invalid.append(('read', dict(path=PATH, **extra)))
         for extra in [dict(extra=0), dict(old='aa'), dict(new='xx'), dict(old='ONE'),
                       dict(new=''), dict(new='one'), dict(new='a' * 32769), dict(new='\0')]:
@@ -152,6 +166,24 @@ class Proposal(unittest.IsolatedAsyncioTestCase):
                 box.receive(0)
             await call(sdk, 'propose', ARGS)
 
+    def test_bad_handshake_and_duplicate_edit_never_publish(self):
+        box = self.inbox()
+        init = dict(protocolVersion='2025-11-25', capabilities={},
+                    clientInfo=dict(name='fixture', version='1'))
+        def frame(method, params, **extra):
+            return json.dumps(dict(jsonrpc='2.0', method=method, params=params, **extra)) + '\n'
+        submit = frame('tools/call', dict(name='propose', arguments=ARGS), id=4)
+        ready = frame('notifications/initialized', {})
+        for data in [frame('initialize', dict(init, extra=True), id=1) + ready + submit,
+                     frame('initialize', init, id=1) + frame('notifications/initialized', {'extra': 1}) + submit,
+                     frame('initialize', init, id=1) + ready + frame('tools/list', {'extra': 1}, id=2),
+                     frame('initialize', init, id=1) + ready + submit.replace('"old":', r'"\u006fld":"bad","old":')]:
+            with self.subTest(data=data):
+                proc = subprocess.run(box.command, input=data.encode(), capture_output=True, timeout=5, check=True)
+                self.assertIn('error', json.loads(proc.stdout.splitlines()[-1]))
+                with self.assertRaises(TimeoutError):
+                    box.receive(0)
+
     def test_malformed_and_oversize(self):
         box = self.inbox()
         data = b'{"id":1,"id":2}\n[]\n\xff\n' + b'x' * 262145 + b'\n'
@@ -159,7 +191,18 @@ class Proposal(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(proc.stderr, b'')
         self.assertEqual([json.loads(line)['error']['code'] for line in proc.stdout.splitlines()],
-                         [-32600] * 3)
+                         [-32600] * 3 if self.python_mcp else [-32700, -32600, -32700])
+
+    async def test_unicode_and_large_frame(self):
+        (self.base / PATH).write_bytes('😃éone'.encode())
+        box = self.inbox()
+        async with client(box) as sdk:
+            self.assertEqual(await call(sdk, 'read', dict(path=PATH, offset=1, length=1)), 'é')
+            args = dict(ARGS, edits=[dict(EDIT, new='界' * 32768)])
+            await call(sdk, 'propose', args)
+            await call(sdk, 'scope', {}, denied=True)
+            await call(sdk, 'read', dict(path=PATH), denied=True)
+        self.assertTrue(box.receive(1).endswith(('😃é' + '界' * 32768).encode()))
 
     async def test_two_files(self):
         second = 'src/config.rs'
@@ -182,6 +225,20 @@ class Proposal(unittest.IsolatedAsyncioTestCase):
                        check=True, timeout=5)
         self.assertEqual((output / 'candidate' / PATH).read_bytes(), b'caf\xc3\xa9 xx aaa\r\n')
         self.assertEqual((self.base / PATH).read_bytes(), b'one xx aaa\r\n')
+
+
+@unittest.skipUnless(os.getenv('FLOW_TEST_NATIVE'), 'set FLOW_TEST_NATIVE and trusted PATH')
+class NativeProposal(Proposal):
+    python_mcp = False
+
+    async def test_stalled_bridge_is_bounded(self):
+        box = self.inbox()
+        slow = self.session / 'slow.py'
+        slow.write_text('import time\ntime.sleep(13)\nprint("late")\n')
+        box.adapter[2] = str(slow)
+        async with client(box) as sdk:
+            await asyncio.wait_for(call(sdk, 'scope', {}, denied=True), timeout=12)
+            self.assertEqual(len((await sdk.list_tools()).tools), 3)
 
 
 if __name__ == '__main__':

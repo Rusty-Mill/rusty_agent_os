@@ -6,8 +6,12 @@ The kernel protects resources. Userspace understands agents.
 **Workbench bootstrap.** The Linux service has an owner-only management CLI.
 Owners can import managed copies, checkpoint, compare, branch, restore and
 promote revisions without Git. The [offline Linux package](docs/workbench/package.md)
-includes the [fixed edit helper](docs/workbench/runs.md), [stdio MCP adapter](workbench/mcp/README.md)
+includes the [fixed edit helper](docs/workbench/runs.md), [native stdio MCP adapter](workbench/mcp/README.md)
 and [local owner console](workbench/console/README.md).
+Build with `python3 -I workbench/package.py --mill-archive "$RAOS_MILL_ARCHIVE" "$archive"`
+using the [pinned Rusty Mill source tar](docs/workbench/native-mcp.md#build-and-verify).
+Launch `"$prefix/bin/raos-mcp" "$prefix/bin/raosd" "$run" "$agent_key_file"` over
+private pipes. Python is an explicit rollback only, never an automatic retry.
 The native kernel is a parallel track, not a prerequisite for Workbench.
 
 ## Workbench · local service (#2041)
@@ -19,7 +23,7 @@ key are not isolation from arbitrary code running under the same UID. This is
 a management example, not the workspace admission protocol or a qualified job host.
 
 Tested on x86-64 Linux with rustc and Cargo 1.101.0, a system C linker, Bash
-and Python 3.14 (stdlib; use 3.11+). No external crates. From the repository
+and Python 3.14 (stdlib; use 3.11+). The daemon alone needs no external crates. From the repository
 root, use a short, executable temporary path on a trusted local filesystem.
 The following Bash example installs into a fresh user prefix, starts the
 foreground daemon, imports an approved sample twice, checkpoints one copy

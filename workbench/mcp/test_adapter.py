@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import smoke
 
@@ -68,6 +70,16 @@ else:
 '''
 
 
+class Launch(unittest.TestCase):
+    def test_missing_native_does_not_run_python(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop('RAOS_MCP', None)
+            root = Path(tmp)
+            with self.assertRaises(FileNotFoundError) as error:
+                asyncio.run(smoke.exercise(root / 'raosd', root, root / 'grant'))
+            self.assertEqual(error.exception.filename, str(root / 'raos-mcp'))
+
+
 class Adapter(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -81,8 +93,8 @@ class Adapter(unittest.TestCase):
         self.binary.chmod(0o700)
 
     def invoke(self, data, code=0):
-        result = subprocess.run([sys.executable, '-I', '-S', smoke.ADAPTER, self.binary,
-                                 self.root, self.key], input=data, capture_output=True, timeout=5)
+        result = subprocess.run(smoke.server_argv(self.binary, self.root, self.key),
+                                input=data, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, code)
         self.assertNotIn(self.key.read_bytes().strip(), result.stdout + result.stderr)
         if not code:

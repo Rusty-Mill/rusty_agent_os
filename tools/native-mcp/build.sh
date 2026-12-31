@@ -16,4 +16,5 @@ cd "$dest/native-mcp"
 export CARGO_HOME="$dest/cargo-home" CARGO_TARGET_DIR="$dest/target"
 cargo build --locked --offline --release
 install -m 700 "$dest/target/release/raos-mcp" "$dest/bin/raos-mcp"
+install -m 700 "$dest/target/release/raos-patch-mcp" "$dest/bin/raos-patch-mcp"
 cp "$dest"/mill/LICENSE-{APACHE,MIT} "$dest/bin/"

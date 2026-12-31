@@ -6,6 +6,30 @@ to the host client. A process sharing this UID is not isolated. Use a clean,
 secret-free, owner-reviewed [Patchlab baseline](patchlab.md) on stable local
 storage with no concurrent writers. Never select protected modules.
 
+## Build and launch
+
+From a trusted checkout as a non-root user, with offline Rust, Python 3.11+,
+the pinned Rusty Mill archive and an absolute private scratch directory:
+
+```sh
+umask 077
+lab=$(mktemp -d "${TMPDIR:?}/adapter.XXXXXXXX")
+bash tools/native-mcp/build.sh "${PINNED_SOURCE_TAR:?}" "$lab/native"
+export PATH="$lab/native/bin:$PATH"
+python3 -ISB tools/flow/start.py --help
+```
+
+The build produces both `raos-mcp` (Workbench) and `raos-patch-mcp`
+(patch inbox). Keep only trusted directories on PATH. The launcher and
+`Inbox` resolve the latter by default. Missing or failed native executables
+never switch transports. For the legacy Python MCP server explicitly pass
+`--python-mcp` to the launcher or `python_mcp=True` to `Inbox`.
+
+Supply the launcher's normal owner arguments and private stdin, and use
+only the single-use command printed on the owner terminal in the trusted
+stdio client. Never reuse the owner's stdin, environment or open descriptors
+for that command. Stop before BUILD unless separately authorized.
+
 ## Trusted client
 
 Import `Inbox` from `proposal` with the trusted `tools/flow` directory on the
@@ -31,8 +55,12 @@ finally:
 ```
 
 `interact` stands for the host's bounded model interaction. Pass no service
-credentials to the subprocess. The command uses isolated Python `-ISB` and
-a private grant file path, not an inline key. The file contains only the
+credentials to the subprocess. Rusty MCP handles framing, initialization,
+tool schemas and dispatch. After validation it calls the local `bridge.py`
+with isolated Python `-ISB`, an empty environment, a private grant path and
+a fixed operation. Private pipes carry only the argument object and raw
+UTF-8 result, not MCP. The bridge calls the same locked Inbox logic as the
+fallback; no authority is cached in Rust. The grant file contains only the
 allowed source text, target and monotonic deadline. Do not log session data.
 The adapter has no daemon client, build, decision or deployment operation.
 
@@ -75,17 +103,16 @@ Example arguments for a fixture containing a unique `// before` comment:
 
 ## Verify
 
-Runtime is Python stdlib only. Tests use the real Python MCP client (tested
-with `mcp` 2.3.0). From the trusted checkout, set `TMPDIR` to a private
-absolute scratch directory, then:
+After the build above, use the real Python MCP client (tested with `mcp`
+2.3.0) to check both adapters. The bridge itself uses only the stdlib.
 
 ```sh
-umask 077
-lab=$(mktemp -d "${TMPDIR:?}/adapter.XXXXXXXX")
 rustc --edition=2021 -D warnings tools/patchlab/main.rs -o "$lab/patchlab"
-FLOW_TEST_PATCHLAB="$lab/patchlab" python -B tests/test_flow_mcp.py -v
+FLOW_TEST_NATIVE=1 FLOW_TEST_PATCHLAB="$lab/patchlab" python -B tests/test_flow_mcp.py -v
+python3 -ISB tests/test_flow_start.py
 ```
 
-Omitting `FLOW_TEST_PATCHLAB` skips only the Rust parser check. Tests use
+Omitting `FLOW_TEST_NATIVE` runs only the fallback suite. Omitting
+`FLOW_TEST_PATCHLAB` skips the Rust parser check. Tests use
 private data fixtures, including two competing stdio processes; no model,
 daemon or execution of proposed code is involved.
