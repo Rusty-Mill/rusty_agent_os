@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workbench Console</title>
+  <link rel="stylesheet" href="/console.css">
+  <script type="module" src="/console.mjs"></script>
+</head>
+<body>
+<header><strong>Rusty Agent OS</strong><span>Workbench Console</span><span class="tag">Local · Owner only</span></header>
+<main>
+  <h1>Workbench Console</h1>
+  <p id="connection" role="status">Locked. Enter the browser code shown in your terminal.</p>
+  <form id="login" autocomplete="off">
+    <label for="code">Browser code</label>
+    <input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="64" required>
+    <button type="submit">Connect</button>
+  </form>
+  <button id="lock" type="button" hidden>Lock console</button>
+  <section id="console" aria-label="Workbench views" hidden>
+    <nav aria-label="View">
+      <button type="button" data-view="graph" aria-pressed="true">Graph</button>
+      <button type="button" data-view="inventory" aria-pressed="false">Inventory</button>
+      <button type="button" data-view="timeline" aria-pressed="false">Timeline</button>
+    </nav>
+    <label for="workspaces">Workspace</label> <select id="workspaces"></select>
+    <div class="frame">
+      <section id="view" aria-label="Selected view"></section>
+      <aside id="detail" aria-label="Selection details"></aside>
+    </div>
+    <p class="muted">Read only. The console shows the most recent 256 loaded events for the selected workspace. Private audit records are not shown.</p>
+  </section>
+</main>
+</body>
+</html>

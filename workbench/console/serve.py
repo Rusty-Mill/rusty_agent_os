@@ -1,0 +1,250 @@
+"""Single-owner, read-only loopback gateway to the Workbench Unix service."""
+import argparse
+from hmac import compare_digest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import struct
+import sys
+from threading import Timer
+from time import monotonic
+
+
+LOOPBACK = '127.0.0.1'
+ID = r'[a-f0-9]{32}'
+LABEL = r'[a-zA-Z0-9_-]{1,32}'
+CURSOR = r'0|[1-9][0-9]{0,19}'
+MAX_SEQ = (1 << 64) - 1
+MAX_REPLY = 70 * 1024
+ASSETS = {
+    '/': ('index.html', 'text/html; charset=utf-8'),
+    '/console.css': ('console.css', 'text/css; charset=utf-8'),
+    '/console.mjs': ('console.mjs', 'text/javascript; charset=utf-8'),
+    '/model.mjs': ('model.mjs', 'text/javascript; charset=utf-8'),
+}
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
+       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+EVENT_FIELDS = set('''workspace seq time_ms request_id subject grant target op kind result
+    revision source parent checkpoint input backup child run job_id tool wall_ms start_request_id
+    cause status output_revision verifier stream bytes truncated redacted'''.split())
+
+
+class Unavailable(ValueError):
+    pass
+
+
+class Denied(ValueError):
+    def __init__(self, status, code):
+        self.status, self.code = status, code
+
+
+def service(socket_path, key, command):
+    deadline = monotonic() + 6
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(6)
+        conn.connect(os.fspath(socket_path))
+        _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != os.geteuid():
+            raise Unavailable()
+        conn.sendall(key + command.encode('ascii'))
+        conn.shutdown(socket.SHUT_WR)
+        raw = bytearray()
+        while True:
+            budget = deadline - monotonic()
+            if budget <= 0:
+                raise Unavailable()
+            conn.settimeout(budget)
+            chunk = conn.recv(min(8192, MAX_REPLY + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if len(raw) > MAX_REPLY:
+                raise Unavailable()
+    if raw == b'forbidden\n':
+        raise Denied(403, 'forbidden')
+    if raw == b'invalid_request\n':
+        raise Denied(400, 'invalid_request')
+    if raw == b'unauthenticated\n':
+        raise Denied(503, 'service_denied')
+    if not raw.endswith(b'\n'):
+        raise Unavailable()
+    rows = raw[:-1].decode('ascii').split('\n')
+    if rows.pop() != 'ok':
+        raise Unavailable()
+    return rows
+
+
+def inventory(rows):
+    result, seen = [], set()
+    if len(rows) > 512:
+        raise Unavailable()
+    for row in rows:
+        match = re.fullmatch(rf'workspace ({ID}) ({ID}) ({LABEL})', row)
+        if not match or match[1] in seen:
+            raise Unavailable()
+        seen.add(match[1])
+        result.append(dict(zip(('id', 'head', 'source'), match.groups())))
+    return {'workspaces': result}
+
+
+def timeline(rows, wid, after):
+    if not 1 <= len(rows) <= 65:
+        raise Unavailable()
+    next_row = rows[-1]
+    events = []
+    for seq, row in enumerate(rows[:-1], after + 1):
+        if len(row) > 1024:
+            raise Unavailable()
+        fields = {}
+        for item in row.split(' '):
+            key, sep, value = item.partition('=')
+            if (not sep or key in fields or not re.fullmatch(r'[a-z_]+', key)
+                    or not re.fullmatch(r'[!-~]+', value)):
+                raise Unavailable()
+            fields[key] = value
+        if (fields.get('workspace') != wid or fields.get('seq') != str(seq)
+                or not {'time_ms', 'request_id', 'subject', 'grant', 'op', 'kind', 'result'} <= fields.keys()
+                or fields['kind'] not in {'publication', 'decision', 'lifecycle', 'exit', 'output', 'verification'}
+                or (fields['kind'] == 'decision' and fields['result'] != 'accepted')
+                or ('run' in fields and not re.fullmatch(ID, fields['run']))):
+            raise Unavailable()
+        events.append({key: value for key, value in fields.items() if key in EVENT_FIELDS})
+    cursor = after + len(events)
+    if cursor > MAX_SEQ or next_row != f'next {cursor}':
+        raise Unavailable()
+    return {'next': str(cursor), 'events': events}
+
+
+class Console(HTTPServer):
+    def __init__(self, root, owner_key, browser_code):
+        if os.geteuid() == 0 or not root.is_absolute() or '..' in root.parts:
+            raise ValueError('use a non-root service account and an absolute private directory')
+        if (not re.fullmatch(rb'[a-fA-F0-9]{64}\n', owner_key)
+                or not re.fullmatch('[a-f0-9]{64}', browser_code)):
+            raise ValueError('invalid local authentication configuration')
+        self.socket_path = root / 'control.sock'
+        self.owner_key = owner_key
+        self.authorization = ('Bearer ' + browser_code).encode('ascii')
+        super().__init__((LOOPBACK, 0), Handler)
+        self.host = f'{LOOPBACK}:{self.server_port}'
+
+    def handle_error(self, request, client_address):
+        # Never log a request or its headers.
+        pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    def handle(self):
+        # HTTPServer has one active handler. Bound idle waits and total time,
+        # including a connection that trickles request headers or stops reading.
+        self.connection.settimeout(2)
+
+        def expire():
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = Timer(9, expire)
+        timer.start()
+        try:
+            super().handle()
+        finally:
+            timer.cancel()
+            timer.join()
+
+    def log_message(self, *_args):
+        pass
+
+    def reply(self, status, body, mime='application/json'):
+        self.close_connection = True
+        self.send_response_only(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Security-Policy', CSP)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def send_error(self, code, *_args, **_kwargs):
+        self.json_reply(code, {'error': 'method_not_allowed' if code == 405 else 'invalid_request'})
+
+    def json_reply(self, code, value):
+        self.reply(code, json.dumps(value, separators=(',', ':')).encode('ascii'))
+
+    def do_POST(self):
+        self.send_error(405)
+
+    do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = do_POST
+
+    def do_GET(self):
+        if self.headers.get_all('Host', []) != [self.server.host]:
+            self.json_reply(403, {'error': 'forbidden'})
+            return
+        if self.path in ASSETS:
+            name, mime = ASSETS[self.path]
+            try:
+                content = Path(__file__).with_name(name).read_bytes()
+            except OSError:
+                self.json_reply(503, {'error': 'unavailable'})
+            else:
+                self.reply(200, content, mime)
+            return
+        page = re.fullmatch(rf'/api/events/({ID})/({CURSOR})', self.path)
+        if self.path != '/api/workspaces' and not page:
+            self.json_reply(404, {'error': 'not_found'})
+            return
+        if (self.headers.get_all('Origin', []) not in ([], [f'http://{self.server.host}'])
+                or self.headers.get_all('Sec-Fetch-Site', []) not in ([], ['same-origin'])):
+            self.json_reply(403, {'error': 'forbidden'})
+            return
+        supplied = self.headers.get_all('Authorization', [])
+        if len(supplied) != 1 or not compare_digest(supplied[0].encode('latin-1'), self.server.authorization):
+            self.json_reply(401, {'error': 'unauthenticated'})
+            return
+        try:
+            if page:
+                wid, after = page[1], int(page[2])
+                if after > MAX_SEQ:
+                    raise Denied(400, 'invalid_request')
+                rows = service(self.server.socket_path, self.server.owner_key, f'events {wid} {after}')
+                value = timeline(rows, wid, after)
+            else:
+                value = inventory(service(self.server.socket_path, self.server.owner_key, 'list'))
+        except Denied as error:
+            self.json_reply(error.status, {'error': error.code})
+        except (OSError, UnicodeError, Unavailable):
+            self.json_reply(503, {'error': 'unavailable'})
+        else:
+            self.json_reply(200, value)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('private_dir', type=Path)
+    args = parser.parse_args()
+    key = sys.stdin.buffer.read(66)
+    code = secrets.token_hex(32)
+    try:
+        with Console(args.private_dir, key, code) as console:
+            with open('/dev/tty', 'w', encoding='ascii') as tty:
+                tty.write(f'Open http://{console.host}/\nBrowser code: {code}\n')
+            console.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError):
+        parser.exit(1, 'Console startup failed: need private stdin, a controlling terminal and a local bind.\n')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

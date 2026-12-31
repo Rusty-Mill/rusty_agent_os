@@ -1,0 +1,280 @@
+import {applyPage, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
+
+const $ = id => document.getElementById(id);
+const views = [...document.querySelectorAll('[data-view]')];
+const newData = workspace => ({workspace, cursor: '0', events: []});
+let session = null;
+let activeView = 'graph';
+let selectedRun = null;
+let inventory = [];
+let data = newData(null);
+let timer;
+let request;
+
+function el(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function setStatus(message) {
+  if ($('connection').textContent !== message) $('connection').textContent = message;
+}
+
+function action(title, subtitle, key, pressed, callback) {
+  const button = el('button', title);
+  button.type = 'button';
+  button.dataset.focus = key;
+  button.setAttribute('aria-pressed', String(pressed));
+  button.append(el('small', subtitle));
+  button.addEventListener('click', callback);
+  return button;
+}
+
+function workspaceButton(w, label = w.source) {
+  return action(label, w.id, 'workspace-' + w.id, w.id === data.workspace && !selectedRun,
+    () => select(w.id));
+}
+
+function runButton(r) {
+  return action(`Run · ${r.state}`, r.id, 'run-' + r.id, r.id === selectedRun, () => {
+    selectedRun = r.id === selectedRun ? null : r.id;
+    render();
+  });
+}
+
+function render() {
+  const focus = document.activeElement?.dataset.focus;
+  const body = $('view');
+  const detail = $('detail');
+  // Keep the native select intact when refreshing the same workspace set.
+  const selectNode = $('workspaces');
+  const optionKey = JSON.stringify(inventory.map(w => [w.id, w.source]));
+  if (selectNode.dataset.options !== optionKey) {
+    selectNode.replaceChildren(...inventory.map(w => {
+      const option = el('option', `${w.source} · ${w.id}`);
+      option.value = w.id;
+      return option;
+    }));
+    selectNode.dataset.options = optionKey;
+  }
+  selectNode.disabled = !inventory.length;
+  selectNode.value = data.workspace ?? '';
+  const w = inventory.find(item => item.id === data.workspace);
+  const runs = visibleRuns(data);
+  const run = runs.find(item => item.id === selectedRun);
+  selectedRun = run?.id ?? null;
+  const title = {graph: 'Relationship graph', inventory: 'Inventory', timeline: 'Timeline'};
+  body.replaceChildren(el('h2', title[activeView]));
+  detail.replaceChildren(el('h2', 'Selection'));
+  if (!w) {
+    body.append(el('p', 'No managed workspaces. Import an approved source with the Workbench CLI.'));
+    return;
+  }
+
+  const noRuns = data.loaded ? 'No run events in the loaded workspace history.' : 'Loading workspace history…';
+  if (activeView === 'graph') {
+    const graph = el('ul');
+    graph.className = 'graph';
+    const root = el('li');
+    root.append(workspaceButton(w));
+    const children = el('ul');
+    const parent = inventory.find(item => item.id === data.parent);
+    if (parent) {
+      const link = el('li');
+      link.append(workspaceButton(parent, 'Branched from · ' + parent.source));
+      children.append(link);
+    }
+    for (const r of runs) {
+      const node = el('li');
+      node.append(runButton(r));
+      children.append(node);
+    }
+    if (children.childElementCount) root.append(children);
+    graph.append(root);
+    body.append(graph);
+    if (!runs.length) body.append(el('p', noRuns));
+  } else if (activeView === 'inventory') {
+    const list = el('ul');
+    list.className = 'rows';
+    for (const item of inventory) {
+      const li = el('li');
+      li.append(workspaceButton(item));
+      list.append(li);
+    }
+    body.append(el('h3', 'Workspaces'), list, el('h3', 'Runs in selected workspace'));
+    const runList = el('ul');
+    runList.className = 'rows';
+    for (const r of runs) {
+      const li = el('li');
+      li.append(runButton(r));
+      runList.append(li);
+    }
+    body.append(runs.length ? runList : el('p', noRuns));
+  } else {
+    if (run) body.append(action('Show all workspace events', 'Clear run filter', 'all', false, () => {
+      selectedRun = null;
+      render();
+      body.querySelector('h2').setAttribute('tabindex', '-1');
+      body.querySelector('h2').focus();
+    }));
+    const rows = visibleTimeline(data, selectedRun);
+    const list = el('ol');
+    list.className = 'events';
+    for (const row of rows) {
+      const item = el('li');
+      const time = new Date(Number(row.time_ms));
+      const timestamp = Number.isNaN(time.getTime()) ? 'Time unavailable' : time.toISOString();
+      item.append(el('strong', `#${row.seq} · ${row.op} · ${row.result}`),
+        el('small', `${timestamp} · ${row.subject} · request ${row.request_id}`));
+      if (row.run || row.job_id) item.append(el('small', 'Run ' + (row.run ?? row.job_id)));
+      if (row.kind === 'output') {
+        item.append(el('small', `${row.stream}: ${row.bytes} bytes recorded · redacted${row.truncated === 'true' ? ' · truncated' : ''}`));
+      }
+      list.append(item);
+    }
+    body.append(rows.length ? list : el('p', data.loaded ? 'No events for this selection.' : 'Loading workspace history…'));
+  }
+
+  const fields = el('dl');
+  for (const [label, value] of Object.entries({
+    Workspace: w.id, Source: w.source, 'Current head': w.head,
+    ...(run && {Run: run.id, State: run.state, Principal: run.subject, Grant: run.grant,
+      Tool: run.tool, 'Input revision': run.revision, 'Output revision': run.output,
+      Verification: run.verification, Verifier: run.verifier}),
+  })) {
+    fields.append(el('dt', label), el('dd', value ?? 'Not in loaded events'));
+  }
+  detail.append(fields);
+  if (focus) body.querySelectorAll('[data-focus]').forEach(button => {
+    if (button.dataset.focus === focus) button.focus({preventScroll: true});
+  });
+}
+
+async function get(path, token, signal) {
+  const response = await fetch(path, {
+    headers: {Authorization: 'Bearer ' + token}, cache: 'no-store', credentials: 'omit',
+    mode: 'same-origin', redirect: 'error', signal,
+  });
+  if (!response.ok) {
+    const body = await response.json();
+    throw new Error(body.error);
+  }
+  return response.json();
+}
+
+function cancelRefresh() {
+  clearTimeout(timer);
+  request?.abort();
+  request = null;
+}
+
+function lock(message, focus = false) {
+  cancelRefresh();
+  session = null;
+  selectedRun = null;
+  data = newData(null);
+  inventory = [];
+  $('console').hidden = true;
+  $('view').replaceChildren();
+  $('detail').replaceChildren();
+  $('workspaces').replaceChildren();
+  delete $('workspaces').dataset.options;
+  $('lock').hidden = true;
+  $('login').hidden = false;
+  $('code').value = '';
+  setStatus(message);
+  if (focus) $('code').focus();
+}
+
+function select(wid) {
+  if (wid === data.workspace) {
+    selectedRun = null;
+    render();
+    return;
+  }
+  cancelRefresh();
+  data = newData(wid);
+  selectedRun = null;
+  render();
+  setStatus('Loading the selected workspace…');
+  refresh();
+}
+
+async function refresh() {
+  if (!session) return;
+  const controller = new AbortController();
+  request = controller;
+  let delay = 2000;
+  try {
+    const token = session;
+    const current = data;
+    const {workspaces, wid, next, added} = await withDeadline(controller, 12000, async signal => {
+      const {workspaces} = await get('/api/workspaces', token, signal);
+      const wid = workspaces.some(w => w.id === current.workspace) ? current.workspace : (workspaces[0]?.id ?? null);
+      const next = wid === current.workspace ? current : newData(wid);
+      if (!wid) return {workspaces, wid, next, added: 0};
+      const page = await get(`/api/events/${wid}/${next.cursor}`, token, signal);
+      return {workspaces, wid, next: applyPage(next, page), added: page.events.length};
+    });
+    if (request !== controller) return;
+    if (wid !== data.workspace) selectedRun = null;
+    const redraw = $('console').hidden || added || wid !== data.workspace || next.loaded !== data.loaded ||
+      JSON.stringify(inventory) !== JSON.stringify(workspaces);
+    inventory = workspaces;
+    data = next;
+    if (redraw) render();
+    const first = !$('login').hidden;
+    $('login').hidden = true;
+    $('lock').hidden = false;
+    $('console').hidden = false;
+    if (first) views.find(tab => tab.dataset.view === activeView).focus();
+    setStatus(added === 64 ? 'Connected · loading more history' : 'Connected · read only');
+    if (added === 64) delay = 100;
+  } catch (error) {
+    if (request !== controller) return;
+    if (error.message === 'unauthenticated') {
+      lock('Browser authentication denied. Check the code from this console instance.', true);
+      return;
+    }
+    $('console').hidden = true;
+    if (error.message === 'forbidden' || error.message === 'service_denied') {
+      setStatus('Access denied. Verify the local service and owner authorization. Retrying…');
+    } else if (error.message === 'invalid_request') {
+      // Store changed underneath the console. Do not display an old cursor as current.
+      data = newData(data.workspace);
+      selectedRun = null;
+      setStatus('Timeline cursor rejected. Reloading authorized history…');
+    } else {
+      setStatus('Service unavailable. Retrying; the previous view is hidden.');
+    }
+  } finally {
+    if (request === controller) {
+      request = null;
+      timer = setTimeout(refresh, delay);
+    }
+  }
+}
+
+$('login').addEventListener('submit', event => {
+  event.preventDefault();
+  const code = $('code').value;
+  $('code').value = '';
+  if (!/^[0-9a-f]{64}$/.test(code)) {
+    lock('Invalid browser code. Use the 64 characters shown in your terminal.', true);
+    return;
+  }
+  cancelRefresh();
+  session = code;
+  $('lock').hidden = false;
+  setStatus('Connecting to the local Workbench service…');
+  refresh();
+});
+$('lock').addEventListener('click', () => lock('Locked. Enter your browser code to reconnect.', true));
+$('workspaces').addEventListener('change', event => select(event.target.value));
+for (const tab of views) tab.addEventListener('click', () => {
+  activeView = tab.dataset.view;
+  for (const other of views) other.setAttribute('aria-pressed', String(other === tab));
+  render();
+});
+addEventListener('pagehide', () => lock('Locked. Enter your browser code to reconnect.'));

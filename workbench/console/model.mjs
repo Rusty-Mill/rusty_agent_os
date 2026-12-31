@@ -1,0 +1,63 @@
+const sequence = /^(0|[1-9][0-9]{0,19})$/;
+const max = 18446744073709551615n;
+export const retention = 256;
+
+export function applyPage(data, page) {
+  if (!sequence.test(page.next) || !Array.isArray(page.events) || page.events.length > 64) {
+    throw new Error('Invalid event page');
+  }
+  let cursor = BigInt(data.cursor);
+  let parent = data.parent;
+  for (const row of page.events) {
+    cursor += 1n;
+    if (row.workspace !== data.workspace || row.seq !== String(cursor)) {
+      throw new Error('Event scope or order changed');
+    }
+    if (row.kind === 'publication' && row.op === 'branch' && row.result === 'committed') {
+      parent = row.parent;
+    }
+  }
+  if (cursor > max || page.next !== String(cursor)) throw new Error('Invalid event cursor');
+  return {...data, parent, loaded: true, cursor: page.next, events: data.events.concat(page.events).slice(-retention)};
+}
+
+export function visibleRuns(data) {
+  const runs = new Map();
+  for (const e of data.events) {
+    if (!e.run) continue;
+    const run = runs.get(e.run) ?? {id: e.run, state: 'not in recent history'};
+    for (const field of ['subject', 'tool', 'revision', 'grant']) {
+      if (e.op !== 'cancel' && e.kind !== 'publication' && e[field]) run[field] = e[field];
+    }
+    if ((e.kind === 'decision' && e.op !== 'cancel') || ['lifecycle', 'exit'].includes(e.kind)) {
+      run.state = e.result;
+    }
+    if (e.output_revision) run.output = e.output_revision;
+    if (e.kind === 'verification') {
+      run.verification = e.result;
+      run.verifier = e.verifier;
+    }
+    runs.delete(e.run);
+    runs.set(e.run, run);
+  }
+  return [...runs.values()].reverse();
+}
+
+export async function withDeadline(controller, ms, operation) {
+  let timeout;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        reject(new Error('unavailable'));
+        controller.abort();
+      }, ms);
+    });
+    return await Promise.race([deadline, operation(controller.signal)]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function visibleTimeline(data, run) {
+  return data.events.filter(e => !run || (e.run ?? e.job_id) === run).reverse();
+}

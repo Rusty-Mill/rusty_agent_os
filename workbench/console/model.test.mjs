@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import test from 'node:test';
+
+const script = new URL('./model.mjs', import.meta.url);
+const load = async () => {
+  assert.ok(existsSync(script), 'the views need a shared event model');
+  return import(script.href);
+};
+const wid = 'a'.repeat(32), run = 'b'.repeat(32), other = 'c'.repeat(32);
+const event = (seq, fields = {}) => ({workspace: wid, seq: String(seq), ...fields});
+
+// Explicit offline fixture: these events are not a live job or stored by the console.
+test('one run identity joins inventory and timeline without treating output as state', async () => {
+  const {applyPage, visibleRuns, visibleTimeline} = await load();
+  const initial = {workspace: wid, cursor: '0', events: []};
+  const data = applyPage(initial, {next: '4', events: [
+    event(1, {kind: 'publication', result: 'committed'}),
+    event(2, {run, kind: 'decision', result: 'accepted', subject: 'agent-a', grant: 'g', tool: 'edit'}),
+    event(3, {run, kind: 'lifecycle', result: 'running'}),
+    event(4, {run, kind: 'output', result: 'captured', stream: 'stdout', redacted: 'true'}),
+  ]});
+  assert.equal(data.cursor, '4');
+  assert.deepEqual(visibleRuns(data).map(r => [r.id, r.state, r.subject, r.grant, r.tool]),
+    [[run, 'running', 'agent-a', 'g', 'edit']]);
+  assert.deepEqual(visibleTimeline(data, run).map(row => row.seq), ['4', '3', '2']);
+  assert.equal(visibleTimeline(data, null).length, 4);
+});
+
+test('cancel acceptance does not roll back lifecycle or replace the start grant', async () => {
+  const {applyPage, visibleRuns} = await load();
+  const initial = {workspace: wid, cursor: '0', events: []};
+  const data = applyPage(initial, {next: '4', events: [
+    event(1, {run, kind: 'decision', op: 'start', result: 'accepted', grant: 'start', revision: 'input'}),
+    event(2, {run, kind: 'lifecycle', op: 'start', result: 'running'}),
+    // Defensive fixture for a separate cancel decision. The base daemon emits
+    // lifecycle/stopping for cancellation, not decision/accepted.
+    event(3, {run, kind: 'decision', op: 'cancel', result: 'accepted', grant: 'cancel'}),
+    event(4, {run, kind: 'publication', result: 'committed', revision: 'new-head'}),
+  ]});
+  const [r] = visibleRuns(data);
+  assert.deepEqual([r.state, r.grant, r.revision], ['running', 'start', 'input']);
+  const ended = applyPage(data, {next: '6', events: [
+    event(5, {run, kind: 'lifecycle', op: 'cancel', result: 'stopping'}),
+    event(6, {run, kind: 'lifecycle', result: 'cancelled'}),
+  ]});
+  assert.equal(visibleRuns(ended)[0].state, 'cancelled');
+});
+
+test('job-linked publications appear in the matching run timeline without inventing a run', async () => {
+  const {applyPage, visibleRuns, visibleTimeline} = await load();
+  const data = applyPage({workspace: wid, cursor: '0', events: []}, {next: '3', events: [
+    event(1, {job_id: run, kind: 'publication', op: 'snapshot', result: 'committed'}),
+    event(2, {run, kind: 'lifecycle', result: 'running'}),
+    event(3, {job_id: other, kind: 'publication', op: 'branch', result: 'committed'}),
+  ]});
+  assert.deepEqual(visibleTimeline(data, run).map(row => row.seq), ['2', '1']);
+  assert.deepEqual(visibleRuns(data).map(row => row.id), [run]);
+});
+
+test('reconnect accepts only the next complete page for the same workspace', async () => {
+  const {applyPage} = await load();
+  const state = {workspace: wid, cursor: '9007199254740992', events: []};
+  const next = '9007199254740993';
+  for (const page of [
+    {next, events: [event(next, {workspace: other})]},
+    {next, events: [event(state.cursor)]},
+    {next, events: []},
+  ]) assert.throws(() => applyPage(state, page));
+  assert.equal(state.cursor, '9007199254740992');
+  const accepted = applyPage(state, {next, events: [event(next)]});
+  assert.deepEqual(applyPage(accepted, {next, events: []}), accepted);
+});
+
+test('refresh deadline aborts a loopback request whose response never finishes', async () => {
+  const {withDeadline} = await load();
+  const server = createServer((_request, response) => {
+    response.writeHead(200, {'Content-Type': 'application/json'});
+    response.write('{');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const controller = new AbortController();
+    await assert.rejects(withDeadline(controller, 250, async signal => {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}`, {signal});
+      return response.json();
+    }), {message: 'unavailable'});
+    assert.equal(controller.signal.aborted, true);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('verification describes a completed run separately from its lifecycle', async () => {
+  const {applyPage, visibleRuns} = await load();
+  for (const result of ['verified', 'not_verified']) {
+    const data = applyPage({workspace: wid, cursor: '0', events: []}, {next: '3', events: [
+      event(1, {run, kind: 'exit', result: 'exited', status: '0'}),
+      event(2, {run, kind: 'lifecycle', result: 'succeeded', output_revision: other}),
+      event(3, {run, kind: 'verification', result, verifier: 'peer', output_revision: other}),
+    ]});
+    const [r] = visibleRuns(data);
+    assert.deepEqual([r.state, r.output, r.verification, r.verifier], ['succeeded', other, result, 'peer']);
+  }
+});
+
+test('retention is bounded without rewinding the resume cursor', async () => {
+  const {applyPage, visibleTimeline} = await load();
+  let state = {workspace: wid, cursor: '0', events: []};
+  for (let i = 0; i < 6; i++) {
+    const events = Array.from({length: 64}, (_, j) => event(i * 64 + j + 1));
+    state = applyPage(state, {next: String((i + 1) * 64), events});
+  }
+  assert.equal(state.cursor, '384');
+  assert.equal(visibleTimeline(state, null).length, 256);
+  assert.equal(visibleTimeline(state, null)[0].seq, '384');
+});
