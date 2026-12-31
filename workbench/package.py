@@ -18,6 +18,8 @@ ASSETS = (
     "console/console.css",
     "console/console.mjs",
     "console/model.mjs",
+    "console/monitor.mjs",
+    "console/monitor.py",
 )
 
 

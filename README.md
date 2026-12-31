@@ -7,7 +7,8 @@ The kernel protects resources. Userspace understands agents.
 Owners can import managed copies, checkpoint, compare, branch, restore and
 promote revisions without Git. The [offline Linux package](docs/workbench/package.md)
 includes the [fixed edit helper](docs/workbench/runs.md), [native stdio MCP adapter](workbench/mcp/README.md)
-and [local owner console](workbench/console/README.md).
+and [local owner console](workbench/console/README.md), including an optional
+[Rusty Mux run monitor](docs/workbench/mux.md).
 Build with `python3 -I workbench/package.py --mill-archive "$RAOS_MILL_ARCHIVE" "$archive"`
 using the [pinned Rusty Mill source tar](docs/workbench/native-mcp.md#build-and-verify).
 Launch `"$prefix/bin/raos-mcp" "$prefix/bin/raosd" "$run" "$agent_key_file"` over

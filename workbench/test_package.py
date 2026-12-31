@@ -85,6 +85,7 @@ class Package(unittest.TestCase):
                 subprocess.run(["tar", "-xf", archive, "-C", prefix], check=True)
                 files = {"bin/raos-mcp", "licenses/LICENSE-APACHE", "licenses/LICENSE-MIT",
                          "bin/raosd", "bin/raos-edit", "mcp/adapter.py",
+                         "console/monitor.mjs", "console/monitor.py",
                          "console/serve.py", "console/index.html", "console/console.css",
                          "console/console.mjs", "console/model.mjs", "console/usage_receipt.py"}
                 self.assertEqual({str(p.relative_to(prefix)) for p in prefix.rglob("*")},

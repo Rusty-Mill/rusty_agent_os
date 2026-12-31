@@ -39,3 +39,37 @@ dd {margin: 0}
   #review-details:has(.owner-proof) dt {margin: 0}
 }
 @media (max-width: 720px) {.frame {grid-template-columns: 1fr} aside {border-left: 0; border-top: 1px solid var(--line)}}
+#monitor-panel {
+  margin: 1rem 0; padding: 1rem; border: 1px solid var(--line); border-radius: .6rem;
+  background: #18232b; overflow-wrap: anywhere;
+}
+.monitor-bar {display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem}
+#monitor-title {font-size: 1.15rem; margin: 0}
+#monitor-run {color: var(--muted); font-size: .875rem}
+#monitor-mode {margin-left: auto}
+#monitor-mode:empty {display: none}
+#monitor-panel button:hover, #monitor-attach {border-color: var(--accent)}
+#monitor-attach {background: #123631}
+#monitor-panel button[aria-disabled=true] {cursor: progress; color: var(--muted)}
+#monitor-panel p {margin: .7rem 0 0; font-size: .9rem}
+#monitor-terminal, #monitor-result {margin-top: .9rem}
+#monitor-terminal .monitor-bar, #monitor-label {font-size: .9rem}
+#monitor-state, #monitor-remaining {font: 600 .9rem ui-monospace, monospace; color: var(--accent)}
+#monitor-state::before {content: ''; display: inline-block; width: .55em; height: .55em; border-radius: 50%; background: currentColor; margin-right: .5em}
+#monitor-panel pre {
+  margin: .45rem 0 0; padding: .8rem 1rem; border-radius: .35rem;
+  font: .9rem/1.65 ui-monospace, monospace; white-space: pre-wrap;
+  background: #091115; color: #d6f3ed; max-height: min(24rem, 48vh); overflow: auto;
+}
+#monitor-access {display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; margin-top: .9rem}
+#monitor-access p {margin: 0; flex: 1 1 19rem}
+#monitor-result {width: 100%}
+@media (max-width: 720px) {
+  #monitor-panel {padding: .8rem}
+  #monitor-run {width: 100%}
+  #monitor-mode {margin-left: 0}
+  #monitor-panel pre {padding: .65rem}
+}
+@media (prefers-color-scheme: light) {
+  #monitor-panel pre {color-scheme: light; background: #edf6f5; color: #112f32}
+}
