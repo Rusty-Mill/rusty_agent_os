@@ -1,0 +1,71 @@
+#![no_std]
+#![no_main]
+
+mod memory;
+
+use core::arch::asm;
+use core::panic::PanicInfo;
+
+const COM1: u16 = 0x3f8;
+
+fn write(register: u16, byte: u8) {
+    // SAFETY: the kernel exclusively owns the PC UART; interrupts are off.
+    unsafe { asm!("out dx, al", in("dx") COM1 + register, in("al") byte) }
+}
+
+fn serial(bytes: &[u8]) {
+    for &byte in bytes {
+        loop {
+            let status: u8;
+            // SAFETY: COM1 line status is readable at CPL0.
+            unsafe { asm!("in al, dx", in("dx") COM1 + 5, out("al") status) }
+            if status & 0x20 != 0 {
+                break;
+            }
+        }
+        write(0, byte);
+    }
+}
+
+fn halt() -> ! {
+    loop {
+        // SAFETY: CPL0, no interrupts or other tasks to service.
+        unsafe { asm!("cli", "hlt") }
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    serial(b"K0 PANIC\n");
+    halt()
+}
+
+#[no_mangle]
+unsafe extern "C" fn kernel_main(entries: *const memory::Entry, count: usize) -> ! {
+    write(1, 0); // disable UART interrupts
+    write(3, 0x80); // divisor latch
+    write(0, 1); // 115200 baud
+    write(1, 0);
+    write(3, 3); // 8N1
+
+    // SAFETY: entry.S passes 0..128 initialized packed records at 0x4000.
+    let map = unsafe { core::slice::from_raw_parts(entries, count) };
+    let Some(address) = memory::frame(map) else {
+        serial(b"raos: no usable frame\n");
+        halt()
+    };
+    // SAFETY: this exclusive aligned frame is usable and identity mapped.
+    let word = address as *mut u64;
+    unsafe {
+        word.write_volatile(0x52414f53);
+        if word.read_volatile() != 0x52414f53 {
+            panic!();
+        }
+        word.write_volatile(0);
+    }
+    serial(b"raos: rust64 memory ok\n");
+    #[cfg(panic_fixture)]
+    panic!("boot fixture");
+    #[cfg(not(panic_fixture))]
+    halt()
+}
