@@ -20,10 +20,13 @@ ASSETS = (
     "console/model.mjs",
     "console/monitor.mjs",
     "console/monitor.py",
+    "console/dashboard.mjs",
 )
 
 
-def build(output, mill_archive):
+def build(output, mill_archive, mux_archive=None, attest_cli=None):
+    if (mux_archive is None) != (attest_cli is None):
+        raise ValueError('provide both --mux-archive and --attest-cli')
     # Keep build products out of both the checkout and any active installation.
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp).resolve()
@@ -45,6 +48,10 @@ def build(output, mill_archive):
             subprocess.run(["bash", HERE.parent / "tools/native-mcp/build.sh", mill_archive, dest],
                            check=True)
             (dest / "bin").rename(native)
+            if mux_archive:
+                subprocess.run(['bash', HERE.parent / 'tools/mux/build.sh', mux_archive,
+                                reserved / 'mux'], check=True)
+                (reserved / 'mux/bin').rename(stage / 'mux')
         finally:
             shutil.rmtree(reserved)
         files = {
@@ -55,6 +62,18 @@ def build(output, mill_archive):
             "bin/raos-edit": stage / "raos-edit",
             **{name: HERE / name for name in ASSETS},
         }
+        if mux_archive:
+            flow = HERE.parent / 'tools/flow'
+            files.update({
+                'bin/workbench': HERE / 'launch.py',
+                'bin/raos-mux': stage / 'mux/raos-mux',
+                'bin/attest-cli': attest_cli,
+                'console/control.py': HERE / 'console/control.py',
+                'console/ledger.py': flow / 'ledger.py',
+                'console/attest_events.py': flow / 'attest_events.py',
+                'licenses/mux-MIT': stage / 'mux/LICENSE-MIT',
+                'licenses/mux-APACHE': stage / 'mux/LICENSE-APACHE',
+            })
         archive = stage / "workbench.tar"
         with tarfile.open(archive, "x", format=tarfile.USTAR_FORMAT) as tar:
             # Fresh headers give fixed ownership and time, independent of source metadata.
@@ -78,8 +97,18 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path, help="new .tar in a private build directory")
     parser.add_argument("--mill-archive", type=Path, default=os.environ.get("RAOS_MILL_ARCHIVE"),
                         help="trusted pinned Rusty Mill source tar (or RAOS_MILL_ARCHIVE)")
+    parser.add_argument('--mux-archive', type=Path, help='pinned Mux tar for the full owner runtime')
+    parser.add_argument('--attest-cli', type=Path, help='trusted absolute Rusty Attest executable to bundle')
     args = parser.parse_args()
+    if bool(args.mux_archive) != bool(args.attest_cli):
+        parser.error('provide both --mux-archive and --attest-cli')
+    if args.attest_cli:
+        binary = args.attest_cli
+        if (not binary.is_absolute() or binary.is_symlink() or not binary.is_file()
+                or binary.stat().st_uid not in (0, os.geteuid()) or binary.stat().st_mode & 0o022
+                or not os.access(binary, os.X_OK)):
+            parser.error('expected a trusted absolute Attest executable')
     if not args.mill_archive or not args.mill_archive.is_file():
         parser.error("provide --mill-archive or RAOS_MILL_ARCHIVE pointing to the pinned source tar")
     os.umask(0o077)
-    build(args.output, args.mill_archive)
+    build(args.output, args.mill_archive, args.mux_archive, args.attest_cli)

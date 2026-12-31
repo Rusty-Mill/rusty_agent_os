@@ -68,6 +68,17 @@ class Package(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertFalse((output.parent / ".raos-native-build").exists())
 
+    def test_desktop_requires_both_companions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'desktop.tar'
+            for option in ('--mux-archive', '--attest-cli'):
+                result = subprocess.run(['python3', '-I', HERE / 'package.py', output,
+                                         '--mill-archive', __file__, option, __file__],
+                                        capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'provide both', result.stderr)
+                self.assertFalse(output.exists())
+
     def test_offline_install(self):
         self.assertNotEqual(os.geteuid(), 0, "use a dedicated non-root account")
         self.addCleanup(os.umask, os.umask(0o077))
@@ -85,7 +96,7 @@ class Package(unittest.TestCase):
                 subprocess.run(["tar", "-xf", archive, "-C", prefix], check=True)
                 files = {"bin/raos-mcp", "licenses/LICENSE-APACHE", "licenses/LICENSE-MIT",
                          "bin/raosd", "bin/raos-edit", "mcp/adapter.py",
-                         "console/monitor.mjs", "console/monitor.py",
+                         "console/monitor.mjs", "console/monitor.py", "console/dashboard.mjs",
                          "console/serve.py", "console/index.html", "console/console.css",
                          "console/console.mjs", "console/model.mjs", "console/usage_receipt.py"}
                 self.assertEqual({str(p.relative_to(prefix)) for p in prefix.rglob("*")},

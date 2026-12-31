@@ -1,0 +1,217 @@
+"""Dashboard acceptance. Set RAOSD and ATTEST_CLI to trusted absolute binaries."""
+import os
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1] / 'tools/flow')]
+import test_console
+from ledger import Ledger
+
+
+class DashboardTest(unittest.TestCase):
+    cli = test_console.ConsoleTest.cli
+    start_daemon = test_console.ConsoleTest.start_daemon
+    reap = staticmethod(test_console.ConsoleTest.reap)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.root, self.state, evidence = [base / s for s in ('service', 'dashboard', 'evidence')]
+        for directory in (self.root, self.state, evidence):
+            directory.mkdir(mode=0o700)
+        self.binary = Path(os.environ['RAOSD'])
+        self.key = secrets.token_hex(32).encode() + b'\n'
+        self.ledger = Ledger(Path(os.environ['ATTEST_CLI']), evidence)
+
+    def open(self):
+        from control import Dashboard
+        return Dashboard(self.binary, self.root, self.key, self.state, self.ledger)
+
+    def test_private_profiles_survive_restart(self):
+        dashboard = self.open()
+        self.assertEqual(dashboard.action(['register', 'Ada_1']), {'ok': True})
+        for name in ('Ada_1', '1a', 'a\n', 'a/b', 'é', 'x'*25, ''):
+            with self.assertRaises(ValueError):
+                dashboard.action(['register', name])
+        self.assertEqual(self.open().snapshot(), dict(enabled=True, recent=[],
+                         agents=[dict(name='Ada_1', workspace=None, seconds=0)],
+                         evidence=dict(state='empty', records=0)))
+        path, = self.state.iterdir()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(self.key.strip(), path.read_bytes())
+        path.write_text('{}')
+        with self.assertRaises(ValueError):
+            self.open()
+        path.unlink()
+        path.symlink_to(self.root / 'missing')
+        with self.assertRaises((ValueError, OSError)):
+            self.open()
+
+    def workspace(self):
+        approved = self.root / 'approved'
+        approved.mkdir(mode=0o700)
+        sample = approved / 'example'
+        sample.mkdir(mode=0o700)
+        (sample / 'note').write_text('private input')
+        config = self.root / 'workbench.conf'
+        config.write_text('request_timeout_ms=500\n')
+        config.chmod(0o600)
+        self.start_daemon()
+        _, wid, head, _ = self.cli('create', 'example').split()
+        dashboard = self.open()
+        dashboard.action(['register', 'Ada'])
+        return dashboard, wid, head
+
+    def test_grant_is_explicit_scoped_and_volatile(self):
+        d, wid, head = self.workspace()
+        for args in (['grant', 'Bob', wid], ['grant', 'Ada', '0'*32],
+                     ['grant', 'Ada', wid, '300'], ['grant', 'Ada', wid+' '],
+                     ['run', 'Ada', wid, head], ['revoke', 'Ada', wid]):
+            with self.assertRaises(ValueError):
+                d.action(args)
+        self.assertEqual(d.action(['grant', 'Ada', wid]), {'ok': True})
+        agent, = d.snapshot()['agents']
+        self.assertEqual(agent['workspace'], wid)
+        self.assertTrue(0 < agent['seconds'] <= 300)
+        self.assertIsNone(self.open().snapshot()['agents'][0]['workspace'])
+        with self.assertRaises(ValueError):
+            d.action(['grant', 'Ada', wid])
+        self.assertEqual(d.action(['revoke', 'Ada', wid]), {'ok': True})
+        self.assertIsNone(d.snapshot()['agents'][0]['workspace'])
+        d.action(['grant', 'Ada', wid])
+        with patch('control.monotonic', return_value=time.monotonic()+301):
+            self.assertIsNone(d.snapshot()['agents'][0]['workspace'])
+            with self.assertRaises(ValueError):
+                d.action(['run', 'Ada', wid, head])
+
+    def test_run_scoped_to_explicit_head_and_bound_after_restart(self):
+        d, wid, head = self.workspace()
+        d.action(['grant', 'Ada', wid])
+        for args in (['run', 'Ada', wid, '0'*32], ['run', 'Ada', wid, head+' '],
+                     ['run', 'Ada', '0'*32, head], ['run', 'Ada', wid, head, 'text']):
+            with self.assertRaises(ValueError):
+                d.action(args)
+        reply = d.action(['run', 'Ada', wid, head])
+        run = reply['run']
+        self.assertEqual(reply, dict(ok=True, run=run))
+        self.assertRegex(run, r'^[0-9a-f]{32}$')
+        events = self.cli('events', wid, '0').splitlines()
+        decision, = [e for e in events if 'op=start' in e and 'kind=decision' in e and run in e]
+        self.assertNotIn('subject=owner', decision)
+        self.assertIn('tool=edit-note', decision)
+        self.assertIn('wall_ms=5000', decision)
+        for _ in range(100):
+            status = self.cli('status-run', run).strip()
+            if status == f'status {run} completed':
+                break
+            time.sleep(.03)
+        self.assertEqual(status, f'status {run} completed')
+        d.action(['sync', wid])
+        self.assertEqual(d.snapshot()['evidence']['records'], self.ledger.verify()['records'])
+        fresh = self.open()
+        self.assertEqual(fresh.snapshot()['recent'], [dict(name='Ada', workspace=wid, run=run)])
+        with self.assertRaises(ValueError):
+            fresh.action(['run', 'Ada', wid, head])
+        d.action(['revoke', 'Ada', wid])
+
+    def test_ambiguous_run_discards_authority_without_retry(self):
+        import serve
+        d, wid, head = self.workspace()
+        d.action(['grant', 'Ada', wid])
+        service = serve.service
+        starts = []
+
+        def ambiguous(path, key, command):
+            if command.startswith('run '):
+                starts.append(command)
+                self.assertTrue(key != self.key)
+                return ['run ' + 'a'*32, 'unexpected']
+            return service(path, key, command)
+
+        with patch('serve.service', ambiguous):
+            with self.assertRaises(RuntimeError):
+                d.action(['run', 'Ada', wid, head])
+        self.assertEqual(starts, [f'run {wid} {head} 5000'])
+        self.assertEqual(d.snapshot()['recent'], [])
+        self.assertIsNone(d.snapshot()['agents'][0]['workspace'])
+
+    def test_explicit_sync_verifies_replay_and_detects_corruption(self):
+        d, wid, _ = self.workspace()
+        with self.assertRaises(ValueError):
+            d.action(['sync', '0'*32])
+        self.assertFalse(list(self.ledger.directory.iterdir()))
+        self.assertEqual(d.action(['sync', wid]), {'ok': True})
+        report = self.ledger.verify()
+        expected = dict(state='verified', records=report['records'])
+        self.assertEqual(d.snapshot()['evidence'], expected)
+        d.action(['sync', wid])
+        self.assertEqual(self.open().snapshot()['evidence'], expected)
+        self.ledger.index.write_text('{}')
+        with self.assertRaises(RuntimeError):
+            d.action(['sync', wid])
+        for controller in (d, self.open()):
+            self.assertEqual(controller.snapshot()['evidence'], dict(state='error', records=0))
+
+    def test_stale_profile_cannot_revoke_a_replacement_grant(self):
+        d, wid, _ = self.workspace()
+        d.action(['grant', 'Ada', wid])
+        self.cli('revoke', wid)
+        d.action(['register', 'Bob'])
+        d.action(['grant', 'Bob', wid])
+        with self.assertRaises((ValueError, RuntimeError)):
+            d.action(['revoke', 'Ada', wid])
+        self.assertIsNone(d.snapshot()['agents'][0]['workspace'])
+        self.assertEqual(d.action(['revoke', 'Bob', wid]), {'ok': True})
+
+    def test_untrusted_export_binary_rejected(self):
+        self.binary = self.root / 'untrusted'
+        self.binary.touch(mode=0o700)
+        self.binary.chmod(0o777)
+        with self.assertRaises(ValueError):
+            self.open()
+
+    def test_atomic_replace_failure_keeps_old_registry(self):
+        d = self.open()
+        d.action(['register', 'Ada'])
+        before = d.snapshot()
+        with patch('control.os.replace', side_effect=OSError):
+            with self.assertRaises(OSError):
+                d.action(['register', 'Bob'])
+        self.assertEqual(d.snapshot(), before)
+        self.assertEqual(self.open().snapshot(), before)
+        self.assertEqual(len(list(self.state.iterdir())), 1)
+
+    def test_definite_busy_preserves_revocation(self):
+        import serve
+        d, wid, head = self.workspace()
+        d.action(['grant', 'Ada', wid])
+        service = serve.service
+
+        def busy(path, key, command):
+            if command.startswith(('run ', 'revoke ')):
+                raise serve.Denied(409, 'busy')
+            return service(path, key, command)
+
+        with patch('serve.service', busy), self.assertRaises(ValueError):
+            d.action(['run', 'Ada', wid, head])
+        with patch('serve.service', busy), self.assertRaises(ValueError):
+            d.action(['revoke', 'Ada', wid])
+        self.assertEqual(d.action(['revoke', 'Ada', wid]), {'ok': True})
+
+    def test_private_directories_required(self):
+        for path in (self.root, self.state):
+            path.chmod(0o750)
+            with self.assertRaises(ValueError):
+                self.open()
+            path.chmod(0o700)
+
+
+if __name__ == '__main__':
+    unittest.main()

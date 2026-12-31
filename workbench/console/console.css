@@ -73,3 +73,66 @@ dd {margin: 0}
 @media (prefers-color-scheme: light) {
   #monitor-panel pre {color-scheme: light; background: #edf6f5; color: #112f32}
 }
+body {margin: 0}
+header strong::before {content: ''; display: inline-block; width: .65em; height: .65em; margin-right: .65em; background: var(--accent); border-radius: 2px; transform: rotate(45deg)}
+header span:not(.tag) {display: none}
+main {padding-block: 1.4rem 3rem}
+h1 {letter-spacing: -.035em; font-size: clamp(1.5rem, 4vw, 2rem)}
+#connection {color: var(--muted); margin: 0 0 1rem}
+#login input, button {max-width: 100%; overflow-wrap: anywhere}
+#login button, #dashboard-panel :is(#dashboard-register, #dashboard-grant, #dashboard-run):enabled {
+  color: #092723; background: var(--accent); font-weight: 650; border-color: transparent;
+}
+button:enabled:hover {border-color: var(--accent); filter: brightness(1.1)}
+#console {clear: both}
+#workspaces {font-size: .925rem; margin-block: .35rem}
+label[for=workspaces] {margin-right: .65rem; color: var(--muted)}
+@media (min-width: 620px) {
+  #lock {float: right; margin-top: -4.5rem}
+  main:has(#lock:not([hidden])) :is(h1, #connection) {margin-right: 10rem}
+  #workspaces {max-width: calc(100% - 8rem)}
+}
+#dashboard-panel {
+  margin-block: .75rem 1.2rem; border: 1px solid var(--line); border-radius: .75rem;
+  background: #162128; overflow-wrap: anywhere; --pad: clamp(.8rem, 2vw, 1.3rem);
+}
+#dashboard-panel summary {
+  cursor: pointer; padding: .8rem var(--pad); font-weight: 650; color: var(--accent);
+  background: linear-gradient(100deg, #113631, #162128); border-radius: inherit;
+}
+#dashboard-panel[open] summary {border-radius: .75rem .75rem 0 0}
+#dashboard-summary {float: right; color: var(--muted); font-size: .9rem; font-weight: 500}
+.dashboard-grid {display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)}
+.dashboard-grid section {min-width: 0; padding: var(--pad); border-top: 1px solid #354853}
+.dashboard-grid section + section {border-left: 1px solid #354853}
+.dashboard-grid h2 {font-size: 1.08rem; margin: 0}
+.dashboard-grid div + h2 {margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid #354853}
+#dashboard-panel p {color: var(--muted); margin: .4rem 0 0; font-size: .9rem}
+.dashboard-row, #dashboard-form {display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; margin-top: .7rem}
+#dashboard-panel :is(input,select) {min-width: 0; max-width: 100%; background: #0f191f; flex: 1 1 10rem}
+#dashboard-panel input::placeholder {color: #aabac3}
+#dashboard-panel button {font-size: .9rem; text-align: center}
+#dashboard-panel :disabled {cursor: not-allowed; background: #141d23; border-color: #32434e; color: #99abb4}
+#dashboard-panel strong {color: var(--accent); font-size: .9rem; font-variant-numeric: tabular-nums}
+#dashboard-panel [data-state=error], #dashboard-panel #dashboard-revoke:enabled {color: #ffb894}
+#dashboard-sync {margin-left: auto}
+.dashboard-footer {margin: 0; padding: .5rem var(--pad); border-top: 1px solid #354853}
+#dashboard-panel #dashboard-status {flex: 1 1 12rem; color: #eaf3f6; margin: 0}
+#dashboard-panel #dashboard-refresh {margin-left: auto; color: var(--muted); background: transparent}
+#dashboard-selection {color: var(--accent); font-weight: 600; scroll-margin-block: 2rem}
+@media (max-width: 860px) {
+  .dashboard-grid {grid-template-columns: minmax(0, 1fr)}
+  .dashboard-grid section + section {border-left: 0}
+}
+@media (max-width: 619px) {
+  #lock {margin-bottom: 1rem}
+  #workspaces, label[for=workspaces] {display: block; width: 100%}
+  #dashboard-summary {float: none; display: block; margin-left: 1.15rem}
+  #dashboard-panel button {flex: 1 1 auto}
+  #dashboard-status:empty {display: none}
+  #dashboard-panel :is(input,select) {flex-basis: 100%}
+  #dashboard-panel select:disabled:empty {display: none}
+  #dashboard-access:empty {display: none}
+  .graph button {max-width: 100%}
+  #review-details pre {white-space: pre-wrap; overflow-wrap: anywhere}
+}

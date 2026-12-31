@@ -19,16 +19,60 @@
   </form>
   <button id="lock" type="button" hidden>Lock console</button>
   <section id="console" aria-label="Workbench views" hidden>
+    <label for="workspaces">Workspace</label> <select id="workspaces"></select>
+    <details id="dashboard-panel" hidden open>
+      <summary>Owner dashboard <span id="dashboard-summary"></span></summary>
+      <div class="dashboard-grid">
+        <section>
+          <h2>Agent access</h2>
+          <p id="dashboard-guide"></p>
+          <form id="dashboard-form" autocomplete="off">
+            <input id="dashboard-name" aria-label="New agent name" placeholder="Name, e.g. Scout" required
+              spellcheck="false" maxlength="24" pattern="[A-Za-z][A-Za-z0-9_\-]{0,23}"
+              title="Start with a letter. Use letters, digits, underscores or hyphens.">
+            <button id="dashboard-register" type="submit">Register</button>
+          </form>
+          <div class="dashboard-row">
+            <select id="dashboard-agent" aria-label="Registered agent"></select>
+            <strong id="dashboard-access"></strong>
+          </div>
+          <div class="dashboard-row">
+            <button type="button" id="dashboard-grant">Grant 5 min</button>
+            <button type="button" id="dashboard-run">Run edit-note</button>
+            <button type="button" id="dashboard-revoke">Revoke</button>
+          </div>
+          <p>Profiles persist. Access ends on expiry, revocation or service restart.</p>
+        </section>
+        <section>
+          <h2>Recent agent runs</h2>
+          <p id="dashboard-history"></p>
+          <div class="dashboard-row">
+            <select id="dashboard-recent" aria-label="Recent run across workspaces"></select>
+            <button type="button" id="dashboard-open">Open run ↓</button>
+          </div>
+          <h2>Local evidence</h2>
+          <div class="dashboard-row">
+            <strong id="dashboard-evidence"></strong>
+            <button type="button" id="dashboard-sync">Export &amp; verify</button>
+          </div>
+          <p>Manual export for the selected workspace. Verification covers the local ledger, not unsynced events.</p>
+        </section>
+      </div>
+      <div class="dashboard-row dashboard-footer">
+        <p id="dashboard-status" role="status"></p>
+        <button id="dashboard-refresh" type="button">Refresh dashboard</button>
+      </div>
+    </details>
     <nav aria-label="View">
       <button type="button" data-view="graph" aria-pressed="true">Graph</button>
       <button type="button" data-view="inventory" aria-pressed="false">Inventory</button>
       <button type="button" data-view="timeline" aria-pressed="false">Timeline</button>
     </nav>
-    <label for="workspaces">Workspace</label> <select id="workspaces"></select>
     <div class="frame">
       <section id="view" aria-label="Selected view"></section>
       <aside id="detail" aria-label="Selection details"></aside>
     </div>
+    <p id="dashboard-selection" tabindex="-1" hidden></p>
     <section id="monitor-panel" aria-labelledby="monitor-title" hidden>
       <div class="monitor-bar">
         <h2 id="monitor-title">Run monitor</h2>
