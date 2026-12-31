@@ -13,6 +13,9 @@ import sys
 from threading import Timer
 from time import monotonic
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import usage_receipt
+
 
 LOOPBACK = '127.0.0.1'
 ID = r'[a-f0-9]{32}'
@@ -139,12 +142,15 @@ def timeline(rows, wid, after):
 
 
 class Console(HTTPServer):
-    def __init__(self, root, owner_key, browser_code):
+    def __init__(self, root, owner_key, browser_code, *, receipts=None):
         if os.geteuid() == 0 or not root.is_absolute() or '..' in root.parts:
             raise ValueError('use a non-root service account and an absolute private directory')
         if (not re.fullmatch(rb'[a-fA-F0-9]{64}\n', owner_key)
                 or not re.fullmatch('[a-f0-9]{64}', browser_code)):
             raise ValueError('invalid local authentication configuration')
+        if receipts is not None:
+            usage_receipt.private(receipts, root)
+        self.receipts = receipts
         self.socket_path = root / 'control.sock'
         self.owner_key = owner_key
         self.authorization = ('Bearer ' + browser_code).encode('ascii')
@@ -292,6 +298,7 @@ class Handler(BaseHTTPRequestHandler):
                 run = preview[1]
                 rows = service(self.server.socket_path, self.server.owner_key, f'preview {run}')
                 value = run_preview(rows, run)
+                usage_receipt.attach(self.server.receipts, self.server.socket_path.parent, rows, value)
             else:
                 value = inventory(service(self.server.socket_path, self.server.owner_key, 'list'))
         except Denied as error:
@@ -305,11 +312,12 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('private_dir', type=Path)
+    parser.add_argument('--receipts', type=Path, help='private external usage verifier directory')
     args = parser.parse_args()
     key = sys.stdin.buffer.read(66)
     code = secrets.token_hex(32)
     try:
-        with Console(args.private_dir, key, code) as console:
+        with Console(args.private_dir, key, code, receipts=args.receipts) as console:
             with open('/dev/tty', 'w', encoding='ascii') as tty:
                 tty.write(f'Open http://{console.host}/\nBrowser code: {code}\n')
             console.serve_forever()

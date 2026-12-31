@@ -54,3 +54,45 @@ and for files an unsigned 8-byte big-endian length followed by the data.
 Repeat acceptance from a trusted checkout with `python3 -IB workbench/test_verify_candidate.py -v`.
 It uses `HEAD:workbench` for a normalized positive copy and checks refusals
 including a changed lockfile, extra Cargo config, links and a FIFO.
+
+## Owner preview
+
+For `edit-usage` only, use the trusted verifier **and its sibling console
+module** from the same release as the console. Keep `$base` an independently
+approved export matching the import, never a managed tree. Create a fresh
+owner-only directory outside the service root, all workspaces and both inputs.
+Use canonical absolute paths, trusted ancestors and no submounts. Only the
+trusted verifier should write there. File permissions cannot protect against
+same-UID code; never share this account or directory with workloads or copy
+in agent reports. This is local evidence, not a signature or daemon attestation.
+
+From the trusted Bash controller, with tracing and auto-export off, `$run` the
+service directory and `$id` the completed run ID, obtain the first line directly
+from the owner CLI. Check the second line and refuse extra lines:
+
+```bash
+set +ax
+receipts=$(mktemp -d) || exit 1
+preview=$(printf '%s\n' "$owner_key" | raosd preview "$run" "$id") || exit 1
+header=${preview%%$'\n'*}
+[[ ${preview#*$'\n'} == 'M src/main.rs' ]] || exit 1
+read -r tag rid parent checkpoint child rest <<<"$header"
+[[ $tag == preview && $rid == "$id" && $child =~ ^[a-f0-9]{32}$ ]] || exit 1
+python3 -IB workbench/verify_candidate.py "$base" "$run/workspaces/$child/tree" \
+  --review "$receipts" "$header" || exit 1
+printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" --receipts "$receipts"
+```
+
+Only a successful check creates `<run-id>.json` (0600, no replacement) in
+the 0700 directory. The console may start first: reopen **Preview saved result**
+after verification. The authenticated preview compares the complete header
+(including run, parent, checkpoint, child, output and heads), both saved image
+content hashes, the exact source edit and all successful checks. It displays
+only the fixed diff and result data, never receipt text or logs. Missing,
+malformed, mismatched, rejected or stale evidence leaves the ordinary preview.
+Changing selection, locking or observing a stale head clears the evidence.
+A completed decision retains the historical preview, not a live-tree guarantee.
+No browser request starts a build or changes decision policy.
+
+Exercise the real service, worker, offline checks and authenticated preview with
+`python3 -IB workbench/test_review.py` using the same toolchain and scratch.

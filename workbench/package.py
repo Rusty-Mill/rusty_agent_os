@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 ASSETS = (
     "mcp/adapter.py",
     "console/serve.py",
+    "console/usage_receipt.py",
     "console/index.html",
     "console/console.css",
     "console/console.mjs",

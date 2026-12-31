@@ -61,3 +61,14 @@ export async function withDeadline(controller, ms, operation) {
 export function visibleTimeline(data, run) {
   return data.events.filter(e => !run || (e.run ?? e.job_id ?? e.review_run) === run).reverse();
 }
+
+export function usageProof(preview) {
+  const proof = preview.independent;
+  if (!proof || preview.rejected || preview.parent_head !== preview.target ||
+      preview.child_head !== preview.source_head || preview.changes.length !== 1 ||
+      preview.changes[0] !== 'M src/main.rs') return null;
+  const c = proof.checks;
+  return `Offline cargo build (before/after): exit ${c.before_build}/${c.after_build}. ` +
+    `Usage matched (expected exit 1): ${c.before_usage}/${c.after_usage}. ` +
+    `Offline cargo test: exit ${c.tests}.`;
+}
