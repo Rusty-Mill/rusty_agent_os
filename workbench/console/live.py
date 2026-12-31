@@ -14,6 +14,70 @@ import test_service
 
 
 class Live(test_service.Service):
+    def test_owner_previews_saved_result_and_original_target_after_head_changes(self):
+        old, wid, head, agent, original = self.edit_fixture()
+        code = secrets.token_hex(32)
+        with serve.Console(self.root, self.key, code) as gateway:
+            worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
+            worker.start()
+
+            def preview(run, token=code):
+                conn = http.client.HTTPConnection('127.0.0.1', gateway.server_port, timeout=5)
+                try:
+                    conn.request('GET', f'/api/runs/{run}/preview',
+                                 headers={'Authorization': 'Bearer ' + token})
+                    response = conn.getresponse()
+                    body = response.read()
+                    self.assertNotIn(b'private input', body)
+                    return response.status, json.loads(body)
+                finally:
+                    conn.close()
+
+            try:
+                unknown = 'a' * 32
+                self.assertEqual(preview(unknown, 'wrong'), (401, {'error': 'unauthenticated'}))
+                self.assertEqual(preview(unknown), (403, {'error': 'forbidden'}))
+                run = self.agent(agent, 'run', wid, head, '5000').split()[1]
+                self.wait_run(run, 'completed')
+                cli = self.ok('result', run).splitlines()
+                _, cli_run, parent, checkpoint, child, output = cli[0].split()
+                self.assertEqual((cli_run, parent), (run, wid))
+                self.agent(agent, 'preview', run, denied=True)
+                child_head = self.ok('inspect', child).split()[2]
+                self.assertNotEqual(child_head, output)
+                expected = dict(run=run, parent=wid, target=head, checkpoint=checkpoint,
+                                child=child, output=output, source_head=child_head,
+                                parent_head=head, child_head=child_head, changes=cli[1:])
+                self.assertEqual(preview(run), (200, expected))
+                self.assertEqual(self.ok('preview', run).splitlines(), [
+                    f'preview {run} {wid} {checkpoint} {child} {output} {head} {child_head} {head} {child_head}',
+                    *cli[1:],
+                ])
+                tree = self.root / 'workspaces'
+                (tree / child / 'tree/note').write_bytes(b'live child change\n')
+                self.assertEqual(preview(run), (200, expected))
+                self.assertEqual((tree / wid / 'tree/note').read_bytes(), original.read_bytes())
+                self.ok('restore', wid, head, checkpoint)
+                current = self.ok('inspect', wid).split()[2]
+                self.assertNotEqual(current, head)
+                self.ok('restore', child, child_head, output)
+                current_child = self.ok('inspect', child).split()[2]
+                self.assertNotEqual(current_child, child_head)
+                self.ok('stop')
+                old.wait(timeout=5)
+                self.start()
+                self.assertEqual(preview(run), (200, expected | {
+                    'parent_head': current, 'child_head': current_child,
+                }))
+                self.assertEqual(original.read_bytes(), b'private input\n')
+                self.assertTrue(any(
+                    {'private', 'op=preview', 'subject=owner', 'result=forbidden'} <= set(row.split())
+                    for row in (self.root / 'events.log').read_text(encoding='ascii').splitlines()
+                ))
+            finally:
+                gateway.shutdown()
+                worker.join(timeout=5)
+
     def test_owner_cancel_requires_origin_and_code_and_audits_stop(self):
         _, wid, head, agent, original = self.edit_fixture()
         code = secrets.token_hex(32)
@@ -105,4 +169,5 @@ class Live(test_service.Service):
 
 if __name__ == '__main__':
     unittest.main(defaultTest=['Live.test_run_and_publications_match_cli',
-                               'Live.test_owner_cancel_requires_origin_and_code_and_audits_stop'])
+                               'Live.test_owner_cancel_requires_origin_and_code_and_audits_stop',
+                               'Live.test_owner_previews_saved_result_and_original_target_after_head_changes'])

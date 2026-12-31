@@ -18,7 +18,10 @@ fn bounded(text: &str, max: u64) -> bool {
 pub(super) fn valid(command: &str) -> bool {
     match command.split(' ').collect::<Vec<_>>().as_slice() {
         ["grant", id, ttl] => valid_id(id) && bounded(ttl, 3600),
-        ["revoke" | "status-run" | "result" | "cancel", id] => valid_id(id),
+        [
+            "revoke" | "status-run" | "result" | "preview" | "cancel",
+            id,
+        ] => valid_id(id),
         ["run", wid, head, wall] => valid_id(wid) && valid_id(head) && bounded(wall, 5000),
         ["scope"] => true,
         _ => false,
@@ -80,7 +83,7 @@ impl Controller {
             return Ok(store.request(data));
         }
         match command.split(' ').collect::<Vec<_>>().as_slice() {
-            [op @ ("status-run" | "result" | "cancel"), id] => Ok(self
+            [op @ ("status-run" | "result" | "preview" | "cancel"), id] => Ok(self
                 .view(store, None, op, id)?
                 .unwrap_or_else(|| store.denied(op, None, "forbidden"))),
             ["grant", wid, ttl] => {
@@ -161,6 +164,7 @@ impl Controller {
                     }
                     return deny(op, "forbidden");
                 }
+                ["preview", _] => return deny("preview", "forbidden"),
                 ["run", target, head, ms] if *target == wid => {
                     let state = store.state(wid)?;
                     if !state.known_head(head) {
@@ -225,22 +229,31 @@ impl Controller {
                 state = "stopping";
             }
         }
-        if op != "result" {
+        if !matches!(op, "result" | "preview") {
             return Ok(Some(format!("status {id} {state}\nok\n")));
         }
         let Some(p) = published.filter(|_| state == "completed") else {
             return Ok(None);
         };
-        let (before, _) =
-            history::image(&store.state(&p.parent)?, &p.checkpoint)?.ok_or_else(corrupt)?;
-        let (after, _) = history::image(&store.state(&p.child)?, &p.output)?.ok_or_else(corrupt)?;
+        let parent = store.state(&p.parent)?;
+        let child = store.state(&p.child)?;
+        let (before, target) = history::image(&parent, &p.checkpoint)?.ok_or_else(corrupt)?;
+        let (after, output_head) = history::image(&child, &p.output)?.ok_or_else(corrupt)?;
         let diff = history::diff::compare(before, after)?;
         if diff != "M note\nok\n" {
             return Err(corrupt());
         }
-        Ok(Some(format!(
-            "result {id} {} {} {} {}\n{diff}",
+        let binding = format!(
+            "{id} {} {} {} {}",
             p.parent, p.checkpoint, p.child, p.output
-        )))
+        );
+        Ok(Some(if op == "preview" {
+            format!(
+                "preview {binding} {target} {output_head} {} {}\n{diff}",
+                parent.head, child.head
+            )
+        } else {
+            format!("result {binding}\n{diff}")
+        }))
     }
 }

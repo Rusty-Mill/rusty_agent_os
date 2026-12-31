@@ -11,9 +11,25 @@ let data = newData(null);
 let timer;
 let request;
 let cancellation;
+let previewRequest;
 
 function canCancel(run) {
   return run && ['accepted', 'running'].includes(run.state);
+}
+
+function canPreview(run) {
+  return run?.state === 'succeeded' && Boolean(run.output);
+}
+
+function clearPreview() {
+  previewRequest?.abort();
+  previewRequest = null;
+  $('preview-run').disabled = false;
+  $('review-status').textContent = '';
+  const panel = $('review-details');
+  delete panel.dataset.run;
+  panel.hidden = true;
+  panel.replaceChildren();
 }
 
 function el(tag, text) {
@@ -71,6 +87,8 @@ function render() {
   selectedRun = run?.id ?? null;
   $('cancel-run').hidden = !canCancel(run);
   $('cancel-run').disabled = Boolean(cancellation);
+  $('preview-run').hidden = !canPreview(run);
+  if (!canPreview(run) || $('review-details').dataset.run !== run?.id) clearPreview();
   const title = {graph: 'Relationship graph', inventory: 'Inventory', timeline: 'Timeline'};
   body.replaceChildren(el('h2', title[activeView]));
   detail.replaceChildren(el('h2', 'Selection'));
@@ -182,6 +200,7 @@ function lock(message, focus = false) {
   cancelRefresh();
   cancellation?.abort();
   cancellation = null;
+  clearPreview();
   $('run-action').textContent = '';
   session = null;
   selectedRun = null;
@@ -250,6 +269,7 @@ async function refresh() {
       return;
     }
     $('console').hidden = true;
+    clearPreview();
     if (error.message === 'forbidden' || error.message === 'service_denied') {
       setStatus('Access denied. Verify the local service and owner authorization. Retrying…');
     } else if (error.message === 'invalid_request') {
@@ -283,6 +303,54 @@ $('login').addEventListener('submit', event => {
   refresh();
 });
 $('lock').addEventListener('click', () => lock('Locked. Enter your browser code to reconnect.', true));
+$('preview-run').addEventListener('click', async () => {
+  const run = visibleRuns(data).find(item => item.id === selectedRun);
+  if (!session || previewRequest || $('console').hidden || !canPreview(run)) return;
+  clearPreview();
+  const controller = new AbortController();
+  const parent = data.workspace;
+  previewRequest = controller;
+  const panel = $('review-details');
+  panel.dataset.run = run.id;
+  $('preview-run').disabled = true;
+  $('review-status').textContent = 'Loading saved result…';
+  try {
+    const result = await withDeadline(controller, 12000, signal =>
+      get(`/api/runs/${run.id}/preview`, session, signal));
+    if (previewRequest !== controller) return;
+    if (result.run !== run.id || result.parent !== parent || result.output !== run.output) {
+      throw new Error('unavailable');
+    }
+    const fields = el('dl');
+    for (const [label, value] of Object.entries({
+      'Target workspace': result.parent, 'Target revision': result.target,
+      'Parent head at preview': result.parent_head, 'Baseline checkpoint': result.checkpoint,
+      'Child workspace': result.child, 'Saved output revision': result.output,
+      'Saved child head': result.source_head, 'Child head at preview': result.child_head,
+    })) fields.append(el('dt', label), el('dd', value));
+    const changes = el('ul');
+    for (const row of result.changes) changes.append(el('li', row));
+    const stale = result.parent_head !== result.target || result.child_head !== result.source_head;
+    panel.replaceChildren(el('h2', 'Saved result preview'), fields,
+      el('p', stale ? 'Stale: a workspace head differed when previewed.'
+        : 'Workspace heads matched when previewed. This does not check live edits.'),
+      el('h3', 'Changed paths'), changes);
+    panel.hidden = false;
+    $('review-status').textContent = 'Saved result loaded.';
+  } catch (error) {
+    if (previewRequest !== controller) return;
+    if (error.message === 'unauthenticated') {
+      lock('Browser authentication denied.', true);
+      return;
+    }
+    $('review-status').textContent = error.message === 'forbidden' ? 'Saved result denied.' : 'Saved result unavailable.';
+  } finally {
+    if (previewRequest === controller) {
+      previewRequest = null;
+      $('preview-run').disabled = false;
+    }
+  }
+});
 $('cancel-run').addEventListener('click', async () => {
   const run = visibleRuns(data).find(item => item.id === selectedRun);
   if (!session || cancellation || $('console').hidden || !canCancel(run)) return;
