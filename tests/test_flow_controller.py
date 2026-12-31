@@ -48,6 +48,18 @@ QEMU exit 0 elapsed seconds 37.84
 """
 
 
+class RecordingLedger:
+    def __init__(self, fail=None):
+        self.events = []
+        self.fail = fail
+
+    def record(self, key, facts):
+        self.events.append((key, facts))
+        if facts['event'] == self.fail:
+            raise RuntimeError('private ledger error')
+        return {'receipt': 'private'}
+
+
 class Controller(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -108,6 +120,123 @@ class Controller(unittest.TestCase):
     def cli(self, op, *args):
         return sp.check_output([self.daemon, op, self.root, *args], input=self.owner + b'\n',
                                timeout=5).decode()
+
+    def test_ingest_before_build(self):
+        ledger = RecordingLedger()
+        flow = controller.Flow(**self.args, ledger=ledger)
+        flow.ingest(self.proposal)
+        self.assertEqual(len(ledger.events), 1)
+        key, facts = ledger.events[0]
+        self.assertEqual(facts['event'], 'proposal')
+        self.assertEqual(facts['proposal_sha256'], hashlib.sha256(self.proposal).hexdigest())
+        self.assertFalse((self.session / 'output').exists())
+        with self.assertRaises(ValueError):
+            flow.prepare(self.proposal + b'other')
+        flow.prepare(self.proposal)
+        self.assertEqual([f['event'] for _, f in ledger.events].count('proposal'), 1)
+
+    def test_failed_observation_is_bound_not_disclosed(self):
+        ledger = self.args['ledger'] = RecordingLedger()
+        self.serial.write_text('private guest text')
+        review = self.prepare()
+        self.assertEqual([f['event'] for _, f in ledger.events], ['proposal', 'build_test'])
+        facts = ledger.events[-1][1]
+        self.assertFalse(facts['observed'])
+        self.assertEqual(facts['candidate'], review['candidate'])
+        self.assertEqual(facts['review_sha256'], hashlib.sha256(
+            (self.session / 'review.json').read_bytes()).hexdigest())
+        for text in ('private guest text', 'src/main.rs', 'old', 'new', self.owner.decode()):
+            self.assertNotIn(text, json.dumps(ledger.events))
+
+    def test_runner_exception_recorded(self):
+        ledger = self.args['ledger'] = RecordingLedger()
+        with patch.object(controller.Flow, '_build', side_effect=OSError('private')):
+            with self.assertRaises(RuntimeError):
+                self.prepare()
+        facts = ledger.events[-1][1]
+        self.assertEqual(facts['event'], 'build_test')
+        self.assertRegex(facts['candidate'], '^[a-f0-9]{64}$')
+        self.assertFalse(facts['observed'])
+        self.assertNotIn('private', json.dumps(facts))
+
+    def test_attested_accept(self):
+        ledger = self.args['ledger'] = RecordingLedger()
+        review = self.prepare()
+        self.assertEqual(self.flow.decide('accept', *self.ids)['state'], 'accepted')
+        self.assertEqual([f['event'] for _, f in ledger.events],
+                         ['proposal', 'build_test', 'decision', 'outcome'])
+        self.assertEqual(len(set(key for key, _ in ledger.events)), 4)
+        for key, facts in ledger.events:
+            self.assertRegex(key, r'^[a-zA-Z0-9:._-]{1,256}$')
+            self.assertLess(len(json.dumps(facts)), 65536)
+            self.assertEqual(facts['run'], review['run'])
+            self.assertEqual(facts['target'], self.head)
+            self.assertEqual(facts['workspace'], self.wid)
+        for _, facts in ledger.events[2:]:
+            self.assertEqual(facts['candidate'], review['candidate'])
+            self.assertEqual(facts['review_sha256'], ledger.events[1][1]['review_sha256'])
+            self.assertEqual(facts['action'], 'accept')
+        self.assertEqual(ledger.events[-1][1]['state'], 'accepted')
+
+    def test_ledger_fault_before_review_stops_flow(self):
+        for event in ('proposal', 'build_test'):
+            with self.subTest(event=event):
+                folder = self.session / event
+                folder.mkdir(mode=0o700)
+                self.args.update(session=folder, ledger=RecordingLedger(event))
+                with self.assertRaisesRegex(RuntimeError, '^evidence unavailable$'):
+                    self.prepare()
+                with self.assertRaises(RuntimeError):
+                    self.flow.preview()
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.flow.prepare(self.proposal)
+                self.assertEqual((folder / 'output').exists(), event == 'build_test')
+
+    def test_decision_fault_blocks_all_mutations(self):
+        self.args['ledger'] = RecordingLedger('decision')
+        self.prepare()
+        self.assertEqual(self.flow.decide('accept', *self.ids)['state'], 'unknown')
+        self.assertEqual(self.cli('history', self.wid), '')
+        self.assertEqual(self.cli('list'), self.cli('inspect', self.wid))
+        with self.assertRaises(RuntimeError):
+            self.flow.decide('accept', *self.ids)
+
+    def test_outcome_fault_does_not_repeat_promotion(self):
+        ledger = self.args['ledger'] = RecordingLedger('outcome')
+        self.prepare()
+        self.assertEqual(self.flow.decide('accept', *self.ids)['state'], 'unknown')
+        self.assertEqual((self.live / 'src/main.rs').read_bytes(), b'new')
+        self.assertEqual(ledger.events[-1][1]['state'], 'accepted')
+        self.assertEqual(len(ledger.events), 4)
+        ledger.fail = None
+        history = self.cli('history', self.wid)
+        with patch.object(controller.sp, 'run', side_effect=AssertionError('no commands')):
+            controller.reconcile_outcome(self.session, ledger)
+        self.assertEqual(ledger.events[-1], ledger.events[-2])
+        self.assertEqual(self.cli('history', self.wid), history)
+        self.assertEqual(self.flow.preview()['state'], 'unknown')
+        for name, replacement in [('outcome', b'stale'), ('proposal', b'other'),
+                                  ('review.json', b'{}'), ('decision.json', b'{}')]:
+            path = self.session / name
+            original = path.read_bytes()
+            path.write_bytes(replacement)
+            with self.assertRaises(ValueError):
+                controller.reconcile_outcome(self.session, ledger)
+            path.write_bytes(original)
+        self.assertEqual(len(ledger.events), 5)
+        with self.assertRaises(RuntimeError):
+            self.flow.decide('accept', *self.ids)
+
+    def test_local_outcome_failure_is_unknown(self):
+        ledger = self.args['ledger'] = RecordingLedger()
+        self.prepare()
+        (self.session / 'outcome').touch(mode=0o600)
+        self.assertEqual(self.flow.decide('accept', *self.ids)['state'], 'unknown')
+        self.assertEqual((self.live / 'src/main.rs').read_bytes(), b'new')
+        self.assertEqual(ledger.events[-1][1]['event'], 'outcome')
+        self.assertEqual(ledger.events[-1][1]['state'], 'unknown')
+        with self.assertRaises(RuntimeError):
+            self.flow.decide('accept', *self.ids)
 
     def test_capture_only_matching_parent(self):
         (self.live / 'Cargo.lock').write_bytes(b'bad')
@@ -203,11 +332,14 @@ class Controller(unittest.TestCase):
                 self.assertNotIn(self.owner, path.read_bytes())
 
     def test_failed_build_can_only_reject(self):
+        ledger = self.args['ledger'] = RecordingLedger()
         self.serial.write_text(GOOD.replace('ok.', 'FAILED.'))
         self.prepare()
         with self.assertRaises((ValueError, RuntimeError)):
             self.flow.decide('accept', *self.ids)
         self.assertEqual(self.flow.decide('reject', *self.ids)['state'], 'rejected')
+        self.assertEqual(ledger.events[-2][1]['action'], 'reject')
+        self.assertEqual(ledger.events[-1][1]['state'], 'rejected')
         self.assertEqual(self.cli('list'), self.cli('inspect', self.wid))
         self.assertEqual(self.cli('history', self.wid), '')
         with self.assertRaises((ValueError, RuntimeError)):
@@ -238,6 +370,7 @@ class Controller(unittest.TestCase):
         self.assertEqual(len(self.cli('list').splitlines()), 1)
 
     def test_lost_promotion_response_never_retries(self):
+        ledger = self.args['ledger'] = RecordingLedger()
         self.prepare()
         cli = self.flow._cli
 
@@ -249,6 +382,8 @@ class Controller(unittest.TestCase):
 
         with patch.object(self.flow, '_cli', lose_reply):
             self.assertEqual(self.flow.decide('accept', *self.ids)['state'], 'unknown')
+        self.assertEqual(ledger.events[-1][1]['event'], 'outcome')
+        self.assertEqual(ledger.events[-1][1]['state'], 'unknown')
         self.assertEqual((self.live / 'src/main.rs').read_bytes(), b'new')
         with self.assertRaises(RuntimeError):
             self.flow.decide('accept', *self.ids)

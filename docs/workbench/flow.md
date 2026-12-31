@@ -49,6 +49,40 @@ already happened. Never retry, resume, or reuse the session. Inspect daemon
 history, evidence and live state manually; checkpoints and children can remain.
 Protect session data until the owner disposes of the demo.
 
+## Optional Rusty Attest evidence
+
+For the [owner launcher](flow-mcp.md), supply both `--attest-cli` (trusted
+executable) and `--attest-dir` (existing owner-only 0700 directory), or omit
+both. Use absolute, symlink-free paths on trusted storage, separate from one
+another and from the service root, baseline, VM assets, scratch and session.
+Use a dedicated flow ledger, not the daemon's store. Neither the MCP client,
+guest nor browser receives the ledger, its paths or receipts. Without the
+options the launcher does not import the ledger module.
+
+An embedding owner may inject `Flow(..., ledger=ledger)` instead. Call
+`flow.ingest(patch)` when the inbox closes, before asking for BUILD consent.
+`prepare` also handles direct ingestion and refuses a different patch. Each
+run records a proposal, a combined `build_test` observation (including failed
+or incomplete preparation), the owner decision **before** any snapshot, and
+the outcome afterward, as far as the flow proceeds. `flow:<run>:<event>` keys
+bind fixed labels, IDs, flags and SHA-256 digests, not source, file names,
+serial output, credentials or exception text. The decision and outcome bind
+the exact candidate and saved review. No receipt authorizes an action or
+proves a guest claim. The private session still contains sensitive raw data.
+
+A ledger fault stops preparation or consumes the decision as `unknown`.
+A saved `accepted` outcome may coexist with an `unknown` response if recording
+failed after promotion. **Never repeat the action.** Inspect the daemon and
+private session first. With the workflow stopped, a trusted owner can call
+`controller.reconcile_outcome(session, ledger)` with the original review
+directory (`--session` plus `/review`) and original ledger. This checks the
+saved proposal, decision, review and outcome against `outcome.sha256` and
+resubmits only the same final metadata under the same key. It needs no daemon
+key, cannot change a workspace and does not resolve an ambiguous promotion.
+The checksum detects accidental changes, not a malicious owner. Missing,
+changed or conflicting evidence requires manual investigation; do not invent
+an outcome or bypass ledger verification.
+
 ## Controller check
 
 From a trusted checkout with offline Rust installed, Python 3.11+ and a short,
@@ -57,8 +91,11 @@ absolute private `TMPDIR` suitable for a Unix socket, run as a non-root user:
 ```sh
 umask 077
 python3 -ISB tests/test_flow_controller.py -v
+python3 -ISB tests/test_flow_start.py -v
 ```
 
 This builds the trusted daemon and Patchlab into private temporary storage,
 uses real owner CLI requests, and substitutes a controlled subprocess for the
-VM runner. It requires neither a model nor VM assets and does not test isolation.
+VM runner. Evidence tests use a recording sink with injected failures. These
+checks require neither a model nor VM assets and do not test isolation or
+the real Attest binary.
