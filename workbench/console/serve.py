@@ -22,6 +22,9 @@ import usage_receipt
 LOOPBACK = '127.0.0.1'
 ID = r'[a-f0-9]{32}'
 LABEL = r'[a-zA-Z0-9_-]{1,32}'
+AGENT = r'[A-Za-z][A-Za-z0-9_-]{0,23}'
+DASHBOARD = re.compile(rf'/api/dashboard/(register/{AGENT}|(?:grant|revoke)/{AGENT}/{ID}|'
+                       rf'run/{AGENT}/{ID}/{ID}|sync/{ID})')
 CURSOR = r'0|[1-9][0-9]{0,19}'
 MAX_SEQ = (1 << 64) - 1
 MAX_REPLY = 70 * 1024
@@ -30,6 +33,7 @@ ASSETS = {
     '/console.css': ('console.css', 'text/css; charset=utf-8'),
     '/console.mjs': ('console.mjs', 'text/javascript; charset=utf-8'),
     '/monitor.mjs': ('monitor.mjs', 'text/javascript; charset=utf-8'),
+    '/dashboard.mjs': ('dashboard.mjs', 'text/javascript; charset=utf-8'),
     '/model.mjs': ('model.mjs', 'text/javascript; charset=utf-8'),
 }
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -160,7 +164,8 @@ def timeline(rows, wid, after):
 
 
 class Console(HTTPServer):
-    def __init__(self, root, owner_key, browser_code, *, receipts=None, mux=None):
+    def __init__(self, root, owner_key, browser_code, *, receipts=None, mux=None, dashboard=None):
+        self.dashboard = dashboard
         if os.geteuid() == 0 or not root.is_absolute() or '..' in root.parts:
             raise ValueError('use a non-root service account and an absolute private directory')
         if (not re.fullmatch(rb'[a-fA-F0-9]{64}\n', owner_key)
@@ -258,7 +263,8 @@ class Handler(BaseHTTPRequestHandler):
         review = re.fullmatch(rf'/api/runs/({ID})/(accept|reject)/({ID})/({ID})', self.path)
         watch = re.fullmatch(rf'/api/monitor/({ID})/({ID})/(?:attach|({ID})/'
                              r'(poll|grant|revoke|detach|status|history))', self.path)
-        if not (route or review or watch):
+        dashboard = DASHBOARD.fullmatch(self.path)
+        if not (route or review or watch or dashboard):
             self.send_error(405)
             return
         if not self.authorized(require_origin=True):
@@ -267,7 +273,16 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(400, {'error': 'invalid_request'})
             return
         try:
-            if watch:
+            if dashboard:
+                if self.server.dashboard is None:
+                    raise Unavailable()
+                try:
+                    value = self.server.dashboard.action(dashboard[1].split('/'))
+                except ValueError:
+                    raise Denied(409, 'denied') from None
+                except Exception:
+                    raise Unavailable() from None
+            elif watch:
                 if not self.server.mux:
                     raise Unavailable()
 
@@ -318,13 +333,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         page = re.fullmatch(rf'/api/events/({ID})/({CURSOR})', self.path)
         preview = re.fullmatch(rf'/api/runs/({ID})/preview', self.path)
-        if self.path not in ('/api/workspaces', '/api/monitor') and not page and not preview:
+        if self.path not in ('/api/workspaces', '/api/monitor', '/api/dashboard') and not page and not preview:
             self.json_reply(404, {'error': 'not_found'})
             return
         if not self.authorized():
             return
         try:
-            if self.path == '/api/monitor':
+            if self.path == '/api/dashboard':
+                try:
+                    value = (self.server.dashboard.snapshot() if self.server.dashboard is not None
+                             else {'enabled': False})
+                except Exception:
+                    raise Unavailable() from None
+            elif self.path == '/api/monitor':
                 value = {'enabled': self.server.mux is not None}
             elif page:
                 wid, after = page[1], int(page[2])

@@ -1,9 +1,13 @@
+import {createDashboard} from './dashboard.mjs';
 import {applyPage, pairReview, usageProof, versionProof, versionReview, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
 import {createMonitor} from './monitor.mjs';
 
 const $ = id => document.getElementById(id);
 const monitor = createMonitor($, (path, method) => withDeadline(new AbortController(), 12000,
   signal => get(path, session, signal, method, path.endsWith('/detach'))));
+const dashboard = createDashboard($, (path, signal, method) => get(path, session, signal, method),
+  openBinding, () => lock('Browser authentication denied.', true));
+let pendingRun;
 const views = [...document.querySelectorAll('[data-view]')];
 const newData = workspace => ({workspace, cursor: '0', events: []});
 let session = null;
@@ -82,6 +86,7 @@ function workspaceButton(w, label = w.source) {
 
 function runButton(r) {
   return action(`Run · ${r.state}`, r.id, 'run-' + r.id, r.id === selectedRun, () => {
+    pendingRun = null;
     selectedRun = r.id === selectedRun ? null : r.id;
     render();
   });
@@ -109,6 +114,9 @@ function render() {
   const run = runs.find(item => item.id === selectedRun);
   selectedRun = run?.id ?? null;
   monitor.select(data.workspace, selectedRun);
+  const destination = $('dashboard-selection');
+  destination.hidden = !run || $('dashboard-panel').hidden;
+  destination.textContent = destination.hidden ? '' : `Run ${run.id} · ${run.state}`;
   $('cancel-run').hidden = !canCancel(run);
   // A successful POST can precede the terminal event by a poll or more.
   for (const item of runs) {
@@ -231,6 +239,9 @@ function cancelRefresh() {
 }
 
 function lock(message, focus = false) {
+  dashboard.lock();
+  pendingRun = null;
+  $('dashboard-selection').textContent = '';
   monitor.select(null, null);
   cancelRefresh();
   for (const action of cancellations.values()) action.controller.abort();
@@ -255,7 +266,23 @@ function lock(message, focus = false) {
   if (focus) $('code').focus();
 }
 
+function openBinding(item) {
+  if (!inventory.some(w => w.id === item.workspace)) {
+    $('dashboard-status').textContent = 'Workspace unavailable. Check Inventory.';
+    return;
+  }
+  pendingRun = item;
+  $('dashboard-status').textContent = 'Loading run history…';
+  cancelRefresh();
+  if (item.workspace !== data.workspace) data = newData(item.workspace);
+  selectedRun = null;
+  render();
+  dashboard.refresh(inventory.find(w => w.id === data.workspace));
+  refresh();
+}
+
 function select(wid) {
+  pendingRun = null;
   if (wid === data.workspace) {
     selectedRun = null;
     render();
@@ -265,6 +292,7 @@ function select(wid) {
   data = newData(wid);
   selectedRun = null;
   render();
+  dashboard.refresh(inventory.find(w => w.id === wid));
   setStatus('Loading the selected workspace…');
   refresh();
 }
@@ -291,13 +319,23 @@ async function refresh() {
       JSON.stringify(inventory) !== JSON.stringify(workspaces);
     inventory = workspaces;
     data = next;
-    if (redraw) render();
+    // Wait for the final page: older runs can fall out of the retained window.
+    if (pendingRun && added < 64) {
+      const {workspace, run} = pendingRun;
+      pendingRun = null;
+      selectedRun = wid === workspace && visibleRuns(data).some(r => r.id === run) ? run : null;
+      render();
+      $('dashboard-status').textContent = selectedRun ? 'Run selected below.'
+        : 'Run not found in the latest 256 events. Check the workspace timeline or CLI.';
+      if (selectedRun) $('dashboard-selection').focus();
+    } else if (redraw) render();
     checkPreviewHeads();
     const first = !$('login').hidden;
     $('login').hidden = true;
     $('lock').hidden = false;
     $('console').hidden = false;
-    if (first) views.find(tab => tab.dataset.view === activeView).focus();
+    if (added < 64 || wid !== current.workspace) dashboard.refresh(inventory.find(w => w.id === wid));
+    if (first) $('workspaces').focus({preventScroll: true});
     setStatus(added === 64 ? 'Connected · loading more history' : 'Connected');
     if (added === 64) delay = 100;
   } catch (error) {
