@@ -87,6 +87,11 @@ See the [Workbench admission contract](docs/workbench/contracts.md) and
 [K0 boot contract and harness instructions](docs/k0.md). Fixture results do not
 prove live Linux enforcement or a guest boot.
 
+For a real [freestanding serial boot](docs/k0.md#boot-the-freestanding-kernel-2046),
+use disposable x86-64 Linux with Rust (`x86_64-unknown-none`), GNU binutils,
+xorriso, QEMU and SeaBIOS. `python3 -B tests/boot.py "$(mktemp -d)/boots"`
+builds and checks both images. The userspace Worker gate must still fail.
+
 | Start here | Question |
 | --- | --- |
 | [Vision and principles](docs/vision.md) | What should an owner be able to do? |
