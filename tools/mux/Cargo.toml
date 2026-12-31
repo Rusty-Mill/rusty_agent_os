@@ -1,0 +1,12 @@
+[package]
+name = "raos-mux"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+rusty_mux_core = { path = "../mill/crates/apps/rusty_mux/crates/core" }
+rusty_uuid = { path = "../mill/crates/foundation/rusty_uuid" }
+rusty_rand = { path = "../mill/crates/foundation/rusty_rand" }

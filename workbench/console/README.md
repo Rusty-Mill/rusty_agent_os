@@ -1,6 +1,8 @@
 # Workbench owner console (#2051–#2052)
 
 Graph, inventory and timeline for one trusted local Workbench owner.
+For the optional [Rusty Mux run monitor](../../docs/workbench/mux.md), add
+`--mux /absolute/trusted/bin/raos-mux` to the console command below.
 Use a modern browser on the **same trusted Linux host** as the daemon. Do not
 forward the port, place it behind a proxy, use it in a shared browser profile,
 or give workloads access to the service account or its browser session.

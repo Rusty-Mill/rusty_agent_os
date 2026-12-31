@@ -1,6 +1,9 @@
 import {applyPage, pairReview, usageProof, versionProof, versionReview, visibleRuns, visibleTimeline, withDeadline} from './model.mjs';
+import {createMonitor} from './monitor.mjs';
 
 const $ = id => document.getElementById(id);
+const monitor = createMonitor($, (path, method) => withDeadline(new AbortController(), 12000,
+  signal => get(path, session, signal, method, path.endsWith('/detach'))));
 const views = [...document.querySelectorAll('[data-view]')];
 const newData = workspace => ({workspace, cursor: '0', events: []});
 let session = null;
@@ -105,6 +108,7 @@ function render() {
   const runs = visibleRuns(data);
   const run = runs.find(item => item.id === selectedRun);
   selectedRun = run?.id ?? null;
+  monitor.select(data.workspace, selectedRun);
   $('cancel-run').hidden = !canCancel(run);
   // A successful POST can precede the terminal event by a poll or more.
   for (const item of runs) {
@@ -206,16 +210,16 @@ function render() {
   });
 }
 
-async function get(path, token, signal, method = 'GET') {
+async function get(path, token, signal, method = 'GET', keepalive = false) {
   const response = await fetch(path, {
     headers: {Authorization: 'Bearer ' + token}, cache: 'no-store', credentials: 'omit',
-    mode: 'same-origin', redirect: 'error', signal, method,
+    mode: 'same-origin', redirect: 'error', signal, method, keepalive,
     // Keep same-origin POST Origin non-null despite the document's no-referrer default.
     referrerPolicy: method === 'POST' ? 'same-origin' : 'no-referrer',
   });
   if (!response.ok) {
     const body = await response.json();
-    throw new Error(body.error);
+    throw Object.assign(new Error(body.error), {status: response.status});
   }
   return response.json();
 }
@@ -227,6 +231,7 @@ function cancelRefresh() {
 }
 
 function lock(message, focus = false) {
+  monitor.select(null, null);
   cancelRefresh();
   for (const action of cancellations.values()) action.controller.abort();
   cancellations.clear();
@@ -302,6 +307,7 @@ async function refresh() {
       return;
     }
     $('console').hidden = true;
+    monitor.select(null, null);
     clearPreview();
     if (error.message === 'forbidden' || error.message === 'service_denied') {
       setStatus('Access denied. Verify the local service and owner authorization. Retrying…');

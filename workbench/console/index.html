@@ -29,6 +29,34 @@
       <section id="view" aria-label="Selected view"></section>
       <aside id="detail" aria-label="Selection details"></aside>
     </div>
+    <section id="monitor-panel" aria-labelledby="monitor-title" hidden>
+      <div class="monitor-bar">
+        <h2 id="monitor-title">Run monitor</h2>
+        <code id="monitor-run"></code>
+        <span id="monitor-mode" role="status"></span>
+        <button id="monitor-attach" type="button">Attach read-only</button>
+        <button id="monitor-detach" type="button" hidden>Detach</button>
+      </div>
+      <div id="monitor-terminal" hidden>
+        <div class="monitor-bar"><strong>Live events</strong><span id="monitor-state" role="status"></span></div>
+        <pre id="monitor-lines" tabindex="0" aria-label="Latest 12 run events"></pre>
+      </div>
+      <div id="monitor-access" hidden>
+        <p id="monitor-help">Grant exclusive access to status and history for this tab for 30 seconds. Other tabs can still watch.</p>
+        <button id="monitor-grant" type="button" aria-describedby="monitor-help">Grant this tab 30s</button>
+        <div id="monitor-commands" class="monitor-bar" hidden>
+          <span id="monitor-remaining" role="timer"></span>
+          <button id="monitor-status" type="button">Status</button>
+          <button id="monitor-history" type="button">History · last 40</button>
+          <button id="monitor-revoke" type="button">Revoke</button>
+        </div>
+        <div id="monitor-result" hidden>
+          <strong id="monitor-label" role="status"></strong>
+          <pre id="monitor-snapshot" tabindex="0" aria-labelledby="monitor-label"></pre>
+        </div>
+      </div>
+      <p class="muted">Redacted events only. No shell, worker input or raw output.</p>
+    </section>
     <button id="cancel-run" type="button" hidden>Request run cancellation</button>
     <p id="run-action" role="status"></p>
     <button id="preview-run" type="button" aria-controls="review-details" hidden>Preview saved result</button>

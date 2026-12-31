@@ -14,6 +14,8 @@ from threading import Timer
 from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import monitor
+from monitor import Denied, Unavailable
 import usage_receipt
 
 
@@ -27,6 +29,7 @@ ASSETS = {
     '/': ('index.html', 'text/html; charset=utf-8'),
     '/console.css': ('console.css', 'text/css; charset=utf-8'),
     '/console.mjs': ('console.mjs', 'text/javascript; charset=utf-8'),
+    '/monitor.mjs': ('monitor.mjs', 'text/javascript; charset=utf-8'),
     '/model.mjs': ('model.mjs', 'text/javascript; charset=utf-8'),
 }
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -36,19 +39,14 @@ EVENT_FIELDS = set('''workspace seq time_ms request_id subject grant target op k
     cause status output_revision verifier stream bytes truncated redacted'''.split())
 
 
-class Unavailable(ValueError):
-    pass
-
-
-class Denied(ValueError):
-    def __init__(self, status, code):
-        self.status, self.code = status, code
-
-
-def service(socket_path, key, command):
-    deadline = monotonic() + 6
+def service(socket_path, key, command, *, deadline=None):
+    if deadline is None:
+        deadline = monotonic() + 6
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(6)
+        budget = deadline - monotonic()
+        if budget <= 0:
+            raise Unavailable()
+        conn.settimeout(budget)
         conn.connect(os.fspath(socket_path))
         _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != os.geteuid():
@@ -162,7 +160,7 @@ def timeline(rows, wid, after):
 
 
 class Console(HTTPServer):
-    def __init__(self, root, owner_key, browser_code, *, receipts=None):
+    def __init__(self, root, owner_key, browser_code, *, receipts=None, mux=None):
         if os.geteuid() == 0 or not root.is_absolute() or '..' in root.parts:
             raise ValueError('use a non-root service account and an absolute private directory')
         if (not re.fullmatch(rb'[a-fA-F0-9]{64}\n', owner_key)
@@ -170,12 +168,20 @@ class Console(HTTPServer):
             raise ValueError('invalid local authentication configuration')
         if receipts is not None:
             usage_receipt.private(receipts, root)
+        if mux is not None and (not mux.is_absolute() or '..' in mux.parts):
+            raise ValueError('use an absolute companion path')
+        self.mux = monitor.Companion(mux) if mux else None
         self.receipts = receipts
         self.socket_path = root / 'control.sock'
         self.owner_key = owner_key
         self.authorization = ('Bearer ' + browser_code).encode('ascii')
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f'{LOOPBACK}:{self.server_port}'
+
+    def server_close(self):
+        if self.mux:
+            self.mux.close()
+        super().server_close()
 
     def handle_error(self, request, client_address):
         # Never log a request or its headers.
@@ -250,7 +256,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         route = re.fullmatch(rf'/api/runs/({ID})/cancel', self.path)
         review = re.fullmatch(rf'/api/runs/({ID})/(accept|reject)/({ID})/({ID})', self.path)
-        if not (route or review):
+        watch = re.fullmatch(rf'/api/monitor/({ID})/({ID})/(?:attach|({ID})/'
+                             r'(poll|grant|revoke|detach|status|history))', self.path)
+        if not (route or review or watch):
             self.send_error(405)
             return
         if not self.authorized(require_origin=True):
@@ -259,7 +267,15 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(400, {'error': 'invalid_request'})
             return
         try:
-            if review:
+            if watch:
+                if not self.server.mux:
+                    raise Unavailable()
+
+                def query(command, deadline):
+                    return service(self.server.socket_path, self.server.owner_key, command, deadline=deadline)
+
+                value = self.server.mux.request(*watch.groups(), query, timeline)
+            elif review:
                 run, decision, target, output = review.groups()
                 rows = service(self.server.socket_path, self.server.owner_key, f'{decision} {run} {target} {output}')
                 if decision == 'reject':
@@ -302,13 +318,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         page = re.fullmatch(rf'/api/events/({ID})/({CURSOR})', self.path)
         preview = re.fullmatch(rf'/api/runs/({ID})/preview', self.path)
-        if self.path != '/api/workspaces' and not page and not preview:
+        if self.path not in ('/api/workspaces', '/api/monitor') and not page and not preview:
             self.json_reply(404, {'error': 'not_found'})
             return
         if not self.authorized():
             return
         try:
-            if page:
+            if self.path == '/api/monitor':
+                value = {'enabled': self.server.mux is not None}
+            elif page:
                 wid, after = page[1], int(page[2])
                 if after > MAX_SEQ:
                     raise Denied(400, 'invalid_request')
@@ -333,11 +351,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('private_dir', type=Path)
     parser.add_argument('--receipts', type=Path, help='private external usage or version verifier directory')
+    parser.add_argument('--mux', type=Path, help='absolute path to the optional raos-mux companion')
     args = parser.parse_args()
     key = sys.stdin.buffer.read(66)
     code = secrets.token_hex(32)
     try:
-        with Console(args.private_dir, key, code, receipts=args.receipts) as console:
+        with Console(args.private_dir, key, code, receipts=args.receipts, mux=args.mux) as console:
             with open('/dev/tty', 'w', encoding='ascii') as tty:
                 tty.write(f'Open http://{console.host}/\nBrowser code: {code}\n')
             console.serve_forever()
