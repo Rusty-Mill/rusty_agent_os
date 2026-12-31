@@ -84,6 +84,149 @@ class Service(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.decode()
 
+    def events(self, wid, after=0):
+        lines = self.ok("events", wid, str(after)).splitlines()
+        rows = [dict(item.split("=", 1) for item in row.split()) for row in lines[:-1]]
+        self.assertEqual(lines[-1], f"next {after + len(rows)}")
+        return rows
+
+    def test_events_replay_after_restart_and_restore(self):
+        self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        other = self.ok("create", "sample").split()[1]
+        rev = self.ok("snapshot", wid, head).split()[2]
+        new = self.ok("restore", wid, head, rev).split()[2]
+        rows = self.events(wid)
+        self.assertEqual([r["seq"] for r in rows], ["1", "2", "3"])
+        self.assertEqual([r["op"] for r in rows], ["create", "snapshot", "restore"])
+        self.assertEqual([r["revision"] for r in rows], [head, rev, new])
+        self.assertEqual(len({r["request_id"] for r in rows}), 3)
+        for r in rows:
+            self.assertEqual((r["subject"], r["grant"], r["workspace"], r["result"]),
+                             ("owner", "owner", wid, "committed"))
+            self.assertGreater(int(r["time_ms"]), 0)
+        self.assertNotIn(other, str(rows))
+        self.ok("stop")
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.start()
+        self.assertEqual(self.events(wid, 1), rows[1:])
+        self.assertEqual(self.events(wid, 3), [])
+        self.assertIn(b"invalid_request", self.command("events", wid, "4").stderr)
+        self.assertIn(b"forbidden", self.command("events", "0" * 32, "0").stderr)
+
+    def test_events_private_denials_and_no_evidence_injection(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        rev = self.ok("snapshot", wid, head).split()[2]
+        self.ok("restore", wid, head, rev)
+        before = self.events(wid)
+        self.assertIn(b"stale_revision", self.command("snapshot", wid, head).stderr)
+        unknown = "f" * 32
+        self.assertIn(b"forbidden", self.command("events", unknown, "0").stderr)
+        self.assertEqual(self.request(b"bogus-key"), b"unauthenticated\n")
+        for cmd in ["verified SECRET", "append SECRET", f"events {wid} 0 SECRET",
+                    f"events {wid} -1", f"events {wid} +1", f"events {wid} 18446744073709551616"]:
+            self.assertEqual(self.request(self.key + cmd.encode()), b"invalid_request\n")
+        self.assertEqual(self.events(wid), before)
+        audit = (self.root / "events.log").read_bytes()
+        for code in (b"invalid_request", b"unauthenticated", b"forbidden", b"stale_revision"):
+            self.assertIn(b"kind=decision result=" + code, audit)
+        for secret in (b"SECRET", b"bogus-key", self.key.strip(), unknown.encode()):
+            self.assertNotIn(secret, audit)
+
+    def test_events_bad_audit_blocks_reads_and_publication(self):
+        self.sample()
+        old = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        journal = self.root / "events.log"
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
+        journal.chmod(0o644)
+        for args in [("status",), ("inspect", wid), ("events", wid, "0"), ("create", "sample"),
+                     ("snapshot", wid, head), ("inspect", "0" * 32)]:
+            self.assertIn(b"enforcement_unavailable", self.command(*args).stderr)
+        self.assertEqual([p.name for p in (self.root / "workspaces").iterdir()], [wid])
+        self.assertFalse((self.root / "workspaces" / wid / "history").exists())
+        self.ok("stop")
+        old.wait(timeout=5)
+        journal.chmod(0o600)
+        journal.write_bytes(journal.read_bytes()[:-1])
+        self.assertNotEqual(self.command("serve").returncode, 0)
+        self.assertFalse(self.socket.exists())
+
+    def test_events_reconcile_interrupted_publication_once(self):
+        self.sample()
+        server = self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        rev = self.ok("snapshot", wid, head).split()[2]
+        expected = self.events(wid)
+        self.ok("stop")
+        server.wait(timeout=5)
+        # Reproduce a crash after checkpoint rename but before the result's
+        # anchor rename. Leave a partial uncommitted record in the data file.
+        journal = self.root / "events.log"
+        prefix = journal.read_bytes().splitlines(keepends=True)[:-1]
+        self.assertIn(b"result=prepared", prefix[-1])
+        self.assertIn(rev.encode(), prefix[-1])
+        data = b"".join(prefix)
+        digest = 14695981039346656037
+        for byte in data:
+            digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+        (self.root / "events.head").write_text(f"v1 {len(data)} {digest}\n")
+        journal.write_bytes(data + b"workspace=partial")
+        for _ in range(2):
+            server = self.start()
+            rows = self.events(wid)
+            self.assertEqual([r["request_id"] for r in rows], [r["request_id"] for r in expected])
+            self.assertEqual(rows[-1]["revision"], rev)
+            self.ok("stop")
+            server.wait(timeout=5)
+        self.assertNotIn(b"partial", journal.read_bytes())
+
+    def test_events_page_boundary_and_raw_socket_cursor(self):
+        self.sample()
+        self.start()
+        _, wid, head, _ = self.ok("create", "sample").split()
+        for _ in range(64):
+            self.ok("snapshot", wid, head)
+        self.assertEqual([int(row["seq"]) for row in self.events(wid)], list(range(1, 65)))
+        page = self.ok("events", wid, "64")
+        self.assertIn("seq=65 ", page)
+        self.assertTrue(page.endswith("next 65\n"))
+        self.assertEqual(self.request(self.key + f"events {wid} 64".encode()),
+                         page.encode() + b"ok\n")
+        self.assertEqual(self.request(self.key + f"events {wid} ".encode() + b"0" * 21),
+                         b"invalid_request\n")
+
+    def test_events_missing_journal_cannot_reset_a_live_cursor(self):
+        self.sample()
+        server = self.start()
+        self.ok("create", "sample")
+        self.ok("stop")
+        server.wait(timeout=5)
+        for name in ("events.log", "events.head"):
+            (self.root / name).unlink()
+        # A lost log is not a pre-event installation. No fresh timeline.
+        self.assertNotEqual(self.command("serve").returncode, 0)
+        self.assertFalse(self.socket.exists())
+
+    def test_events_branch_and_promotion_link_only_committed_revisions(self):
+        self.sample()
+        self.start()
+        _, parent, head, _ = self.ok("create", "sample").split()
+        base = self.ok("snapshot", parent, head).split()[2]
+        _, child, first, _ = self.ok("branch", parent, base).split()
+        candidate = self.ok("snapshot", child, first).split()[2]
+        new = self.ok("promote", parent, child, candidate).split()[2]
+        origin, checkpoint = self.events(child)
+        self.assertEqual((origin["op"], origin["parent"], origin["checkpoint"], origin["revision"]),
+                         ("branch", parent, base, first))
+        self.assertEqual(checkpoint["revision"], candidate)
+        change, = self.events(parent, 2)
+        self.assertEqual((change["op"], change["child"], change["checkpoint"], change["revision"]),
+                         ("promote", child, candidate, new))
+
     def test_independent_imports_survive_restart(self):
         source = self.sample()
         old = self.start()

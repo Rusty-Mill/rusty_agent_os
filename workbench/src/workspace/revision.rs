@@ -233,14 +233,18 @@ impl Store {
         let Some((input, base)) = history::image(state, rev)? else {
             return Ok("forbidden\n".into());
         };
-        self.create(&state.name, |stage, child, first| {
-            history::materialize(input, &stage.join("tree"))?;
-            record(
-                &stage.join("branch"),
-                &format!("branch {child} {first} {} {base} {rev}\n", state.id),
-            )?;
-            Ok(None)
-        })
+        self.create(
+            &state.name,
+            Some((&state.id, rev)),
+            |stage, child, first| {
+                history::materialize(input, &stage.join("tree"))?;
+                record(
+                    &stage.join("branch"),
+                    &format!("branch {child} {first} {} {base} {rev}\n", state.id),
+                )?;
+                Ok(None)
+            },
+        )
     }
 
     pub(super) fn restore(&self, state: &State, args: &str) -> io::Result<String> {
@@ -320,7 +324,7 @@ impl Store {
             let (op, from) = if let Some(plan) = &mut promotion {
                 let live = history::body(&stage, &saved, &row)?;
                 if !history::diff::equal(live, &mut plan.baseline)? {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
                 ("promote", plan.child)
             } else {
@@ -334,16 +338,24 @@ impl Store {
                 &event,
             )?;
             File::open(&stage)?.sync_all()?;
-            if let Some(plan) = promotion {
-                plan.pending.check()?;
+            let mut details = format!(" input={} checkpoint={rev} backup={saved}", state.head);
+            if op == "promote" {
+                details.push_str(&format!(" child={from}"));
             }
-            pending.check()?;
-            exchange(&parent, id)?;
-            Ok(true)
+            self.events
+                .publication(op, id, &new, &details, &parent, || {
+                    if let Some(plan) = promotion {
+                        plan.pending.check()?;
+                    }
+                    pending.check()?;
+                    exchange(&parent, id)?;
+                    Ok(true)
+                })
         };
         match publish() {
-            Ok(true) => (),
-            Ok(false) => {
+            Ok(Some(true)) => (),
+            Ok(None) => return Ok("commit_unknown\n".into()),
+            Ok(Some(false)) => {
                 discard(&stage)?;
                 return Ok("stale_revision\n".into());
             }
@@ -353,12 +365,7 @@ impl Store {
             }
         }
         // Commit point passed. A failed sync or cleanup is not a rejection.
-        if parent
-            .sync_all()
-            .and_then(|_| discard(&stage))
-            .and_then(|_| parent.sync_all())
-            .is_err()
-        {
+        if discard(&stage).and_then(|_| parent.sync_all()).is_err() {
             return Ok("commit_unknown\n".into());
         }
         Ok(format!("workspace {id} {new} {}\nok\n", state.name))
