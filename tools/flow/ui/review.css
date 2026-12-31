@@ -1,0 +1,38 @@
+/* Workbench console palette and controls; no remote assets. */
+:root {color-scheme: dark; font: 16px/1.5 system-ui,sans-serif; color: #eaf3f6; background: #10171c;
+  --line: #445b68; --muted: #b8cbd5; --accent: #88e4d4; --risk: #ffafa8; --wait: #ffda89}
+* {box-sizing: border-box}
+[hidden] {display: none !important}
+header, .row, form {display: flex; gap: .8rem; align-items: center; flex-wrap: wrap}
+header {border-bottom: 1px solid var(--line); padding: 1rem max(4%, 1rem)}
+header span, dt, section p {color: var(--muted)}
+.tag {margin-left: auto; color: var(--accent); font-size: .9rem}
+main {max-width: 1240px; margin: auto; padding: 1rem max(4%, 1rem)}
+.row {justify-content: space-between}
+h1, h2 {line-height: 1.25; margin: 0}
+h2 {font-size: 1.2rem}
+button, input {border: 1px solid var(--line); border-radius: .4rem; min-height: 44px; padding: .45rem .75rem; color: inherit; background: #1b2932; font: inherit; max-width: 100%}
+input {width: 26rem; min-width: 0}
+button {cursor: pointer; font-weight: 600}
+#reject {border-color: var(--risk); color: var(--risk)}
+#unlock, #accept {background: var(--accent); color: #10171c}
+button:hover:enabled {border-color: white; filter: brightness(1.1)}
+button:disabled, #accept:disabled {cursor: not-allowed; background: #26343e; color: var(--muted); border-color: var(--line)}
+:focus-visible {outline: 2px solid white; outline-offset: 2px}
+#panel {display: grid; grid-template-columns: minmax(0,1fr) minmax(21rem,33%); border: 1px solid var(--line); border-radius: .6rem; overflow: hidden}
+section, aside {padding: 1.1rem; min-width: 0}
+aside {border-left: 1px solid var(--line); background: #18232b}
+#checks {padding-block: .75rem; border-block: 1px solid var(--line); font-weight: 600}
+small, .wait {color: var(--wait)}
+.risk, .minus {color: var(--risk)}
+.ok, .plus {color: var(--accent)}
+dt {font-size: .85rem; margin-top: .7rem}
+dd, pre, ul {font: .9rem/1.55 ui-monospace,monospace; overflow-wrap: anywhere; margin: 0; font-variant-ligatures: none}
+ul {padding: .65rem 0 0; list-style: none}
+pre {padding: .85rem; background: #0a1116; border: 1px solid var(--line); overflow: auto; white-space: pre-wrap; max-height: 48vh; margin-top: .75rem; tab-size: 4}
+#diff {margin-bottom: 1.5rem}
+#diagnostics {max-height: 32vh}
+@media (max-width: 800px) {
+  #panel {grid-template-columns: minmax(0,1fr)}
+  aside {border-left: 0; border-top: 1px solid var(--line)}
+}
