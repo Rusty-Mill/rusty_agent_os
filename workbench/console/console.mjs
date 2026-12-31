@@ -13,6 +13,17 @@ let request;
 const cancellations = new Map();
 const acceptRequests = new Map();
 let previewRequest;
+let watchedHeads;
+
+function checkPreviewHeads() {
+  if (!watchedHeads || !inventory.some(w => watchedHeads.has(w.id) && watchedHeads.get(w.id) !== w.head)) return;
+  // Latch the warning; polling must never replace or revalidate a preview.
+  watchedHeads = null;
+  const accept = $('accept-run');
+  if (accept) accept.disabled = true;
+  $('review-details').querySelector('p').textContent =
+    'Stale: a different workspace head was observed. This does not check live edits.';
+}
 
 function canCancel(run) {
   return run && ['accepted', 'running'].includes(run.state);
@@ -23,6 +34,7 @@ function canPreview(run) {
 }
 
 function clearPreview() {
+  watchedHeads = null;
   previewRequest?.abort();
   previewRequest = null;
   $('preview-run').disabled = false;
@@ -272,6 +284,7 @@ async function refresh() {
     inventory = workspaces;
     data = next;
     if (redraw) render();
+    checkPreviewHeads();
     const first = !$('login').hidden;
     $('login').hidden = true;
     $('lock').hidden = false;
@@ -344,6 +357,10 @@ function acceptanceButton(preview) {
       if (acceptRequests.get(run) !== controller) return;
       if (result.run !== run || result.state !== 'accepted' || result.parent !== parent ||
           !/^[a-f0-9]{32}$/.test(result.head) || result.head === target) throw new Error('unavailable');
+      if (button.isConnected) {
+        watchedHeads = null;
+        $('review-details').querySelector('p').textContent = 'This preview shows the saved result before promotion.';
+      }
       message = `Accepted. Parent workspace now has revision ${result.head}.`;
     } catch (error) {
       if (acceptRequests.get(run) !== controller) return;
@@ -402,6 +419,11 @@ $('preview-run').addEventListener('click', async () => {
     if (!stale) panel.append(acceptanceButton(result));
     panel.hidden = false;
     $('review-status').textContent = 'Saved result loaded.';
+    if (!stale) {
+      panel.querySelector('p').setAttribute('role', 'status');
+      watchedHeads = new Map([[result.parent, result.target], [result.child, result.source_head]]);
+      checkPreviewHeads();
+    }
   } catch (error) {
     if (previewRequest !== controller) return;
     if (error.message === 'unauthenticated') {
