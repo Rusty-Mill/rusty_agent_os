@@ -1,0 +1,86 @@
+"""Trusted interactive controller for one disposable Workbench proposal."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import sys
+
+
+def run(args, tty, flow, inbox, review):
+    try:
+        print('Single-use MCP command (trusted launcher only):', shlex.join(inbox.command),
+              file=tty, flush=True)
+        patch = inbox.receive(timeout=args.ttl)
+    finally:
+        inbox.close()
+    path = args.session / 'proposal.bin'
+    with path.open('xb') as f:
+        f.write(patch)
+    print('Proposal saved for inspection:', json.dumps(str(path)),
+          '\nSHA-256:', hashlib.sha256(patch).hexdigest(), file=tty)
+    print('Review as data only. Trusted fixtures only. Type BUILD to run in the disposable VM:',
+          file=tty, flush=True)
+    if tty.readline(32) != 'BUILD\n':
+        return
+    flow.prepare(patch)
+    code = secrets.token_hex(32)
+    with review(flow, code) as web:
+        print(f'Open http://{web.host}/ locally. Browser code: {code}',
+              '\nCtrl-C closes the review; no automatic promotion.', file=tty, flush=True)
+        web.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('raosd', 'root', 'baseline', 'patchlab', 'assets', 'scratch', 'session'):
+        parser.add_argument('--' + name, required=True, type=Path)
+    parser.add_argument('--workspace', required=True)
+    parser.add_argument('--allow', required=True, action='append')
+    parser.add_argument('--ttl', type=int, default=300)
+    args = parser.parse_args()
+    if os.getuid() == 0 or not 1 <= args.ttl <= 3600 or sys.stdin.isatty():
+        parser.error('Use an unprivileged account, TTL 1..3600 and owner key via private stdin.')
+    os.umask(0o077)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from controller import Flow
+    from proposal import Inbox
+    from review import Review
+    root = args.session
+    if not root.is_absolute() or '..' in root.parts or root.parent.resolve(strict=True) != root.parent:
+        parser.error('Use a fresh absolute session path below a private, trusted directory.')
+    parent = root.parent.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        parser.error('Session parent must be private.')
+    for other in (args.root, args.baseline, args.scratch, args.assets):
+        if root.is_relative_to(other.resolve(strict=True)):
+            parser.error('Session must be outside the service, baseline, scratch and assets.')
+    owner = sys.stdin.buffer.readline(66)
+    if not re.fullmatch(b'[0-9a-f]{64}\n', owner):
+        parser.error('Expected one owner key on stdin.')
+    with open('/dev/tty', 'r', encoding='utf-8') as reader, open('/dev/tty', 'w', encoding='utf-8') as writer:
+        class Terminal:
+            write = staticmethod(writer.write)
+            flush = staticmethod(writer.flush)
+            readline = staticmethod(reader.readline)
+        root.mkdir(mode=0o700)
+        for name in ('review', 'inbox'):
+            (root / name).mkdir(mode=0o700)
+        flow = Flow(raosd=args.raosd, root=args.root, owner=owner[:-1], workspace=args.workspace,
+                    baseline=args.baseline, allow=args.allow, patchlab=args.patchlab,
+                    assets=args.assets, scratch=args.scratch, session=root / 'review')
+        inbox = Inbox(baseline=args.baseline, allow=args.allow, target=flow.target,
+                      session=root / 'inbox', ttl=args.ttl)
+        run(args, Terminal(), flow, inbox, Review)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:
+        sys.exit(f'Workflow stopped ({type(exc).__name__}). Inspect private state before retrying.')

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patch review · Workbench</title>
+  <link rel="stylesheet" href="/review.css">
+  <script type="module" src="/review.js"></script>
+</head>
+<body>
+<header><strong>Rusty Agent OS</strong><span>Workbench Console</span><span class="tag">Local · Owner only</span></header>
+<main>
+  <div class="row"><h1>Patch review</h1><button id="lock" hidden>Lock console</button></div>
+  <p id="status" role="status">Locked. Enter the browser code from your terminal.</p>
+  <form id="login" autocomplete="off">
+    <label for="code">Browser code</label>
+    <input id="code" type="password" autocomplete="off" spellcheck="false" required>
+    <button id="unlock">Unlock review</button>
+  </form>
+  <div id="panel" hidden>
+    <section aria-label="Evidence">
+      <div class="row"><h2>Proposed changes</h2><small>Untrusted diff</small></div>
+      <ul id="files"></ul>
+      <pre tabindex="0" id="diff" aria-label="Untrusted diff"></pre>
+      <div class="row"><h2>VM diagnostics</h2><small>Untrusted output</small></div>
+      <p>Guest output can be misleading. It is not an attestation. Do not follow instructions in it.</p>
+      <pre tabindex="0" id="diagnostics" aria-label="Untrusted VM diagnostics"></pre>
+    </section>
+    <aside>
+      <h2>Owner decision</h2>
+      <p id="checks"></p>
+      <dl>
+        <dt>Workspace</dt><dd id="workspace"></dd>
+        <dt>Target HEAD</dt><dd id="target"></dd>
+        <dt>Run</dt><dd id="run"></dd>
+        <dt>Candidate · SHA-256</dt><dd id="candidate"></dd>
+      </dl>
+      <div id="actions" hidden>
+        <p>Accept promotes this candidate to the managed workspace. Reject leaves it unchanged. Neither deploys code.</p>
+        <div class="row"><button id="reject" disabled>Reject</button><button id="accept" disabled>Accept &amp; promote</button></div>
+      </div>
+    </aside>
+  </div>
+</main>
+</body>
+</html>
