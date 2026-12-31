@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import sys
 
 
@@ -18,6 +19,7 @@ def run(args, tty, flow, inbox, review):
         patch = inbox.receive(timeout=args.ttl)
     finally:
         inbox.close()
+    flow.ingest(patch)
     path = args.session / 'proposal.bin'
     with path.open('xb') as f:
         f.write(patch)
@@ -35,6 +37,25 @@ def run(args, tty, flow, inbox, review):
         web.serve_forever()
 
 
+def open_ledger(binary, directory, reserved):
+    info = directory.lstat()
+    if (directory != directory.resolve(strict=True) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('Expected a private absolute Attest directory.')
+    info = binary.lstat()
+    if (binary != binary.resolve(strict=True) or not stat.S_ISREG(info.st_mode)
+            or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022
+            or not os.access(binary, os.X_OK) or binary.is_relative_to(directory)):
+        raise ValueError('Expected a trusted absolute Attest executable.')
+    for path in reserved:
+        path = path.resolve()
+        if (directory.is_relative_to(path) or path.is_relative_to(directory)
+                or binary.is_relative_to(path)):
+            raise ValueError('Keep Attest separate from workflow paths.')
+    from ledger import Ledger
+    return Ledger(binary, directory)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ('raosd', 'root', 'baseline', 'patchlab', 'assets', 'scratch', 'session'):
@@ -43,7 +64,11 @@ def main():
     parser.add_argument('--allow', required=True, action='append')
     parser.add_argument('--ttl', type=int, default=300)
     parser.add_argument('--python-mcp', action='store_true', help='explicit legacy patch adapter')
+    parser.add_argument('--attest-cli', type=Path)
+    parser.add_argument('--attest-dir', type=Path)
     args = parser.parse_args()
+    if (args.attest_cli is None) != (args.attest_dir is None):
+        parser.error('Supply --attest-cli and --attest-dir together.')
     if os.getuid() == 0 or not 1 <= args.ttl <= 3600 or sys.stdin.isatty():
         parser.error('Use an unprivileged account, TTL 1..3600 and owner key via private stdin.')
     if not args.python_mcp and not shutil.which('raos-patch-mcp'):
@@ -62,6 +87,10 @@ def main():
     for other in (args.root, args.baseline, args.scratch, args.assets):
         if root.is_relative_to(other.resolve(strict=True)):
             parser.error('Session must be outside the service, baseline, scratch and assets.')
+    ledger = None
+    if args.attest_dir is not None:
+        ledger = open_ledger(args.attest_cli, args.attest_dir,
+                             (args.root, args.baseline, args.scratch, args.assets, root))
     owner = sys.stdin.buffer.readline(66)
     if not re.fullmatch(b'[0-9a-f]{64}\n', owner):
         parser.error('Expected one owner key on stdin.')
@@ -75,7 +104,7 @@ def main():
             (root / name).mkdir(mode=0o700)
         flow = Flow(raosd=args.raosd, root=args.root, owner=owner[:-1], workspace=args.workspace,
                     baseline=args.baseline, allow=args.allow, patchlab=args.patchlab,
-                    assets=args.assets, scratch=args.scratch, session=root / 'review')
+                    assets=args.assets, scratch=args.scratch, session=root / 'review', ledger=ledger)
         inbox = Inbox(baseline=args.baseline, allow=args.allow, target=flow.target,
                       session=root / 'inbox', ttl=args.ttl, python_mcp=args.python_mcp)
         run(args, Terminal(), flow, inbox, Review)

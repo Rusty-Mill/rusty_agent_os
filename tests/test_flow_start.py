@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 class Start(unittest.TestCase):
@@ -25,6 +25,7 @@ class Start(unittest.TestCase):
                 terminal.readline.return_value = answer
                 start.run(args, terminal, flow, inbox, web)
                 inbox.close.assert_called_once()
+                flow.ingest.assert_called_once_with(inbox.receive.return_value)
                 self.assertEqual(flow.prepare.called, answer == 'BUILD\n')
                 self.assertEqual(web.called, answer == 'BUILD\n')
                 flow.decide.assert_not_called()
@@ -37,9 +38,38 @@ class Start(unittest.TestCase):
         def launch(*args):
             return subprocess.run([*cmd, *args], input=b'', env={'PATH': '/nonexistent'},
                                   capture_output=True, timeout=5).stderr
+        for flag in ('--attest-cli', '--attest-dir'):
+            self.assertIn(b'--attest-cli and --attest-dir', launch(flag, 'unused'))
         self.assertIn(b'raos-patch-mcp', launch())
         self.assertIn(b'unrecognized arguments', launch('--python'))
         self.assertNotIn(b'raos-patch-mcp', launch('--python-mcp'))
+
+    def test_attest_is_private_and_separate(self):
+        spec = importlib.util.spec_from_file_location('start', Path(__file__).resolve().parents[1] / 'tools/flow/start.py')
+        start = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(start)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, ledger=MagicMock()) as modules:
+            home = Path(tmp)
+            paths = [home / name for name in ('root', 'baseline', 'scratch', 'assets', 'session')]
+            for path in paths:
+                path.mkdir(mode=0o700)
+            evidence = home / 'attest'
+            evidence.mkdir(mode=0o700)
+            binary = home / 'cli'
+            binary.touch(mode=0o700)
+            alias = home / 'alias'
+            alias.symlink_to(evidence)
+            for bad in (*paths, alias, home):
+                with self.assertRaises(ValueError):
+                    start.open_ledger(binary, bad, paths)
+            evidence.chmod(0o755)
+            with self.assertRaises(ValueError):
+                start.open_ledger(binary, evidence, paths)
+            evidence.chmod(0o700)
+            constructor = modules['ledger'].Ledger
+            constructor.assert_not_called()
+            self.assertIs(start.open_ledger(binary, evidence, paths), constructor.return_value)
+            constructor.assert_called_once_with(binary, evidence)
 
     def test_timeout_revokes_without_building(self):
         spec = importlib.util.spec_from_file_location('start', Path(__file__).resolve().parents[1] / 'tools/flow/start.py')

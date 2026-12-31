@@ -112,12 +112,46 @@ def _observed(text, digest, count):
                 and status == 'guest process status 0')
 
 
+def _checksum(facts):
+    return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest().encode()
+
+
+def _submit(ledger, facts):
+    try:
+        return ledger.record(f"flow:{facts['run']}:{facts['event']}", facts)
+    except Exception:
+        raise RuntimeError('evidence unavailable') from None
+
+
+def reconcile_outcome(session: Path, ledger):
+    """Owner-only replay of checked metadata. Never reconstruct or retry an action."""
+    session = _directory(session)
+    decision = json.loads(_read(session / 'decision.json', 1024))
+    _require(isinstance(decision, dict) and decision.keys() == {
+        'run', 'workspace', 'target', 'candidate', 'review_sha256', 'action'})
+    for name in ('run', 'workspace', 'target'):
+        _require(re.fullmatch(_ID, decision[name]))
+    _require(_read(session / 'run', 32) == decision['run'].encode())
+    _require(re.fullmatch('[a-f0-9]{64}', decision['candidate']))
+    review = _read(session / 'review.json', 64 << 20)
+    _require(hashlib.sha256(review).hexdigest() == decision['review_sha256'])
+    state = _read(session / 'outcome', 8).decode('ascii')
+    _require((decision['action'] == 'accept' and state in ('accepted', 'stale', 'unknown'))
+             or (decision['action'] == 'reject' and state == 'rejected'))
+    proposal = hashlib.sha256(_read(session / 'proposal', 1 << 20)).hexdigest()
+    facts = dict(event='outcome', state=state, proposal_sha256=proposal, **decision)
+    _require(_read(session / 'outcome.sha256', 64) == _checksum(facts))
+    return _submit(ledger, facts)
+
+
 class Flow:
     def __init__(self, *, raosd: Path, root: Path, owner: bytes, workspace: str,
                  baseline: Path, allow: list[str], patchlab: Path, assets: Path,
-                 scratch: Path, session: Path):
+                 scratch: Path, session: Path, ledger=None):
         _require(os.getuid() and re.fullmatch(_ID, workspace) and re.fullmatch(rb'[0-9a-fA-F]{64}', owner))
         self._lock = threading.Lock()
+        self._ledger = ledger
+        self._proposal = None
         self._review = None
         self._state = 'pending'
         self._workspace = workspace
@@ -180,11 +214,49 @@ class Flow:
             return text + '\n[build runner failed]', False
         return text, _observed(text, digest, count)
 
+    def _facts(self, event, **details):
+        return dict(event=event, run=self._run, workspace=self._workspace, target=self.target,
+                    proposal_sha256=self._proposal, **details)
+
+    def _record(self, event, **details):
+        if self._ledger is not None:
+            try:
+                _submit(self._ledger, self._facts(event, **details))
+            except RuntimeError:
+                self._state = 'unknown'
+                raise
+
+    def _finish(self, state, binding):
+        try:
+            _directory(self._session)
+            _save(self._session / 'outcome', state.encode())
+            if self._ledger is not None:
+                facts = self._facts('outcome', state=state, **binding)
+                _save(self._session / 'outcome.sha256', _checksum(facts))
+        except (OSError, ValueError):
+            state = 'unknown'
+        self._record('outcome', state=state, **binding)
+        self._state = state
+
+    def ingest(self, patch: bytes):
+        with self._lock:
+            self._ingest(patch)
+
+    def _ingest(self, patch):
+        _require(isinstance(patch, bytes) and len(patch) <= 1 << 20 and self._state == 'pending')
+        digest = hashlib.sha256(patch).hexdigest()
+        if self._proposal is None:
+            self._proposal = digest
+            self._record('proposal', baseline_sha256=_digest(self._original))
+        else:
+            _require(self._proposal == digest)
+
     def prepare(self, patch: bytes):
         with self._lock:
             if self._review is not None:
                 raise RuntimeError('review already prepared')
-            _require(isinstance(patch, bytes) and len(patch) <= 1 << 20)
+            self._ingest(patch)
+            digest = None
             try:
                 self._check_parent()
                 _directory(self._session)
@@ -208,8 +280,14 @@ class Flow:
                               observed=observed, state='pending')
                 encoded = json.dumps(review, sort_keys=True).encode()
                 _save(self._session / 'review.json', encoded)
+                self._record('build_test', candidate=digest, observed=observed,
+                             diagnostics_sha256=hashlib.sha256(diagnostics.encode()).hexdigest(),
+                             review_sha256=hashlib.sha256(encoded).hexdigest())
                 self._review = encoded
-            except (OSError, sp.SubprocessError):
+            except (OSError, ValueError, sp.SubprocessError):
+                self._state = 'unknown'
+                self._record('build_test', candidate=digest, observed=False,
+                             failure='preparation' if digest is None else 'incomplete')
                 raise RuntimeError('cannot prepare proposal') from None
 
     def preview(self):
@@ -253,10 +331,6 @@ class Flow:
         return child, revision
 
     def _decide_once(self, action, review):
-        _directory(self._session)
-        evidence = dict(action=action, run=self._run, workspace=self._workspace, target=self.target,
-                        candidate=review['candidate'], review_sha256=hashlib.sha256(self._review).hexdigest())
-        _save(self._session / 'decision.json', json.dumps(evidence).encode())
         if action == 'reject':
             return 'rejected'
         try:
@@ -282,10 +356,18 @@ class Flow:
             # Consume before any I/O. A missing reply is never permission to retry.
             self._state = 'unknown'
             try:
-                state = self._decide_once(action, review)
-                _save(self._session / 'outcome', state.encode())
-                self._state = state
-            except (OSError, ValueError, sp.SubprocessError):
+                _directory(self._session)
+                binding = dict(action=action, candidate=review['candidate'],
+                               review_sha256=hashlib.sha256(self._review).hexdigest())
+                evidence = dict(run=self._run, workspace=self._workspace, target=self.target, **binding)
+                _save(self._session / 'decision.json', json.dumps(evidence).encode())
+                self._record('decision', **binding)
+                try:
+                    state = self._decide_once(action, review)
+                except (OSError, ValueError, sp.SubprocessError):
+                    state = 'unknown'
+                self._finish(state, binding)
+            except (OSError, ValueError, RuntimeError, sp.SubprocessError):
                 pass  # unknown, including failures writing evidence after promotion
             return dict(review, state=self._state)
         finally:
