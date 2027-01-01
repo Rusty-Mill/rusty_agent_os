@@ -127,3 +127,38 @@ for bank in (56,152):
     image[bank*512+4096] ^= 1
 agent.write_bytes(image)
 check(recovery('agents',agent,'agents.iso'),'damaged dispatcher enters Recovery without running queued work')
+# Recovery must not import a stronger grant or resurrect a removed package.
+def damage_service(source):
+    bad = bytearray(source.read_bytes())
+    for sector in (32,128):
+        bad[sector*512+4096] ^= 1
+    disk.write_bytes(bad)
+
+
+def console(volume, cmd):
+    return subprocess.run([sys.executable,'-B',str(root/'tools/runtime.py'),'--iso',
+                           str(a.bundle/'runtime.iso'),'--disk',str(volume),cmd],
+                          capture_output=True,text=True,timeout=10,check=cmd=='list')
+
+
+damage_service(denied)
+rescue(disk,trusted,refused,error='catalog mismatch')
+private = a.output/'private.raw'
+rescue(disk,denied,private)
+check(not refused.exists() and not json.loads(console(private,'list').stdout)[1]['workspace']
+      and journal(private,0)==254,'recovery never regrants denied workspace access')
+removed = a.output/'removed.raw'
+removed.write_bytes(trusted.read_bytes())
+package = [sys.executable,'-B',str(root/'tools/package.py')]
+plan = json.loads(subprocess.check_output(package+['plan',str(removed)]))
+subprocess.run(package+['remove',str(removed),'--approve',plan['approval']],
+               check=True,capture_output=True)
+damage_service(removed)
+rescue(disk,trusted,refused,error='catalog mismatch')
+rebuilt = a.output/'still-removed.raw'
+rescue(disk,removed,rebuilt)
+attempt = console(rebuilt,'start 83')
+check(not refused.exists() and rebuilt.read_bytes()==removed.read_bytes() and attempt.returncode!=0 and
+      'launch denied' in attempt.stderr and [app['id'] for app in
+      json.loads(console(rebuilt,'list').stdout)]==[41,96,97],
+      'removed app stays absent in both recovered executable banks')

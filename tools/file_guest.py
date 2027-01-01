@@ -25,7 +25,7 @@ def exchange(proc, count):
     return bytes(result)
 
 
-def launch(a,packet,stem='files',magic=b'FIL1',*,grant=True):
+def launch(a,packet,stem='files',magic=b'FIL1',*,grant=True,cut_marker=None,expected_replies=None,slow_writes=False):
     ids = [41,83,96,97]
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -33,15 +33,16 @@ def launch(a,packet,stem='files',magic=b'FIL1',*,grant=True):
         manifest.write_bytes(magic+bytes([41,8,0,4])+b'FILE'+b''.join(bytes([i,8,int(grant or i!=a.id),0])+bytes(4) for i in ids[1:]))
         client = folder/'client.elf'
         image = bytearray((a.bundle/'fileprobe.elf').read_bytes())
-        base = image.index(bytes.fromhex('ab73c13400000000'),8192)+8
-        image[base:base+len(packet)] = packet
+        if packet is not None:
+            base = image.index(bytes.fromhex('ab73c13400000000'),8192)+8
+            image[base:base+len(packet)] = packet
         client.write_bytes(image)
         trace = folder/'file.trace'
         iso = stem+('-cut.iso' if a.cut else '.iso')
         cmd = ['qemu-system-x86_64','-machine','pc,accel=tcg','-m','128M','-smp','1',
                '-nodefaults','-no-user-config','-no-reboot','-display','none','-monitor','none',
                '-nic','none','-serial','stdio','-boot','order=d,strict=on','-d','int','-D',str(trace),
-               '-drive',f'file={path(a.disk)},format=raw,if=ide,index=0,cache=writethrough',
+               '-drive',f'file={path(a.disk)},format=raw,if=ide,index=0,cache=writethrough'+(',throttling.iops-write=20' if slow_writes else ''),
                '-drive',f'file={path(a.bundle/iso)},format=raw,media=cdrom,if=ide,index=2,readonly=on',
                '-fw_cfg','name=opt/raos/profile,string=Launch']
         for key,file in zip(['directory','app0','app1','app2','app3'], [manifest,a.bundle/(stem+'.elf'),client,client,client]):
@@ -56,6 +57,7 @@ def launch(a,packet,stem='files',magic=b'FIL1',*,grant=True):
                     raise SystemExit('launch refused')
                 if a.cut:
                     marker = b'CUT AFTER DATA\n' if stem=='workspace' and a.action in ('exchange','snapshot','restore') else b'CUT AFTER BLOCK\n'
+                    marker = cut_marker or marker
                     if exchange(proc,len(marker))!=marker:
                         raise SystemExit('cut missing')
                     raise SystemExit('interrupted')
@@ -71,6 +73,11 @@ def launch(a,packet,stem='files',magic=b'FIL1',*,grant=True):
                 proc.kill()
         trace_bytes = trace.read_bytes()
         words = [int(w,16) for w in re.findall(rb'v=81 .*cpl=3 .*SP=001b:0000000000022... .*\nRAX=(9[0-9a-f]{15})',trace_bytes)]
+        if expected_replies is not None:
+            route = (0x90000002 | (a.id<<8))<<32
+            if code or words != [route | (i<<48) | n for i,n in enumerate(expected_replies,1)]:
+                raise SystemExit(f'wrong same-boot replies: {words}, exit {code}')
+            return
         if not grant and code==30 and not words:
             raise SystemExit('FILE permission denied')
         if len(words)!=1 or words[0]>>32 != 0x90010002|(a.id<<8):

@@ -21,7 +21,9 @@ fn out(port: u16, byte: u8) {
     unsafe { asm!("out dx, al", in("dx") port, in("al") byte) }
 }
 fn ready(data: bool) -> Option<()> {
-    for _ in 0..200_000 {
+    // A writethrough IDE backend can remain busy across a host flush.
+    // Bound polling, not retries: never reissue an ambiguous command.
+    for _ in 0..2_000_000 {
         let state: u8;
         unsafe { asm!("in al, dx", in("dx") 0x1f7u16, out("al") state) }
         if state & 0x80 != 0 {
