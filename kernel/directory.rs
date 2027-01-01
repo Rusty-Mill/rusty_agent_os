@@ -135,6 +135,9 @@ pub unsafe fn init() {
 }
 
 pub fn dispatch(op: u64) -> u64 {
+    // AGT1 owner-only extended dispatcher launch shares normal admission.
+    let pipe = cfg!(agents) && (0x2900..=0x293f).contains(&op);
+    let op = if pipe { 0x2100 | (op & 63) } else { op };
     // SAFETY: trusted peer trap, serialized on one CPU with IF clear.
     let Some(rows) = (unsafe { TABLE }) else {
         return 0x300;
@@ -197,7 +200,12 @@ pub fn dispatch(op: u64) -> u64 {
                 let Some(next) = EPOCH.checked_add(1) else {
                     return 0x300;
                 };
-                if !scheduler::start(i, rows[i].image, op as u8, rows[i].limit) {
+                if !scheduler::start(
+                    i,
+                    rows[i].image,
+                    u16::from(op as u8) | (u16::from(pipe) << 8),
+                    rows[i].limit,
+                ) {
                     return 0x300;
                 }
                 GEN[i] = next;

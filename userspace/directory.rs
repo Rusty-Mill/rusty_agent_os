@@ -92,7 +92,15 @@ struct Process {
 }
 
 fn start(i: usize, job: &mut Process, seed: u8, supervise: bool) -> [u8; 2] {
-    let result = ipc(0x2000 | ((i as u64) << 8) | u64::from(seed));
+    admit(
+        job,
+        seed,
+        supervise,
+        0x2000 | ((i as u64) << 8) | u64::from(seed),
+    )
+}
+fn admit(job: &mut Process, seed: u8, supervise: bool, op: u64) -> [u8; 2] {
+    let result = ipc(op);
     if result >> 8 != 9 {
         return [b'D', 0];
     }
@@ -182,6 +190,8 @@ fn live(banner: &[u8]) -> ! {
             let current = arg != 0 && arg == job.handle;
             reply = match op {
                 b'V' if ipc(0xe20 + i as u64) != 0x331 => reply,
+                #[cfg(agents)]
+                b'X' if i == 1 && arg < 64 => admit(job, arg, false, 0x2900 | u64::from(arg)),
                 b'N' | b'V' => start(i, job, arg, op == b'V'),
                 #[cfg(runtime)]
                 b'M' if arg == 0 => [op, ipc(0xe30 + i as u64) as u8],
