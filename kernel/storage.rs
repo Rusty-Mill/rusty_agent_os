@@ -150,8 +150,11 @@ fn load(area: u8, index: u8) -> Option<Snapshot> {
 fn recover() -> Option<[Snapshot; AREAS]> {
     let mut b = [0; 128];
     transfer(0, 0xec, &mut b)?;
+    let extended = cfg!(all(workspace, not(runtime))) && b[30] == 128;
     if b[30]
-        != if cfg!(runtime) {
+        != if extended {
+            128
+        } else if cfg!(runtime) {
             224
         } else if cfg!(files) {
             32
@@ -168,6 +171,8 @@ fn recover() -> Option<[Snapshot; AREAS]> {
                 *b"AGT1"
             } else if cfg!(runtime) {
                 *b"RUN1"
+            } else if extended {
+                *b"WSP2"
             } else if cfg!(workspace) {
                 *b"WSP1"
             } else if cfg!(files) {
@@ -576,6 +581,12 @@ fn verify_files(w: &[u32; WORDS]) -> Option<bool> {
 }
 #[cfg(workspace)]
 fn file_io(op: u64) -> u64 {
+    #[cfg(not(runtime))]
+    if op >> 24 == (15 << 36) | (1 << 8) {
+        // A bad slot is local to history, not a failed live volume.
+        return history::request((op >> 16) as u8, (op >> 8) as u8, op as u8)
+            .map_or(ERROR, |n| OK | u64::from(n));
+    }
     if op == (15 << 60) | 32 {
         if let Some(n) = generation(true) {
             return OK | u64::from(n);
@@ -613,6 +624,9 @@ fn file_io(op: u64) -> u64 {
         OK | u64::from(checksum(buf))
     }
 }
+
+#[cfg(all(workspace, not(runtime)))]
+mod history;
 
 // Separately flushed high water mark: a rolled-back directory cannot issue
 // the same handle for a different file. A torn counter fails closed.
