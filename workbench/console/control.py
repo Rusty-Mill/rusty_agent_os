@@ -1,4 +1,5 @@
 """Single-owner dashboard. Persist labels and run bindings, never capabilities."""
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import json
 import os
@@ -116,6 +117,14 @@ class Dashboard:
         self._external_path = state / 'external.json'
         self._external = read_registry(self._external_path, [])
         check_profiles(self._names, self._external)
+        self._runs_path = state / 'claude-runs.json'
+        runs = self._claude_runs = read_registry(self._runs_path, [])
+        if (not isinstance(runs, list) or len(runs) > 20 or not all(
+                isinstance(r, dict) and set(r) == {'name', 'workspace', 'run'}
+                and valid(NAME, r['name']) and valid(serve.ID, r['workspace'])
+                and valid(serve.ID, r['run']) for r in runs)
+                or len({r['run'] for r in runs}) != len(runs)):
+            raise ValueError('invalid Claude history')
         self._lock = Lock()
         self._grants = {}
         self._dispatch = self._worker = None
@@ -185,6 +194,8 @@ class Dashboard:
                 result['external'] = [row.copy() for row in self._external]
             if self._dispatch:
                 result['dispatch'] = self._dispatch.copy()
+            if self._claude_runs:
+                result['claude_runs'] = [r.copy() for r in self._claude_runs]
             return result
 
     def enable_dispatch(self, claude, invoke):
@@ -221,7 +232,7 @@ class Dashboard:
             key = rows[0].encode('ascii') + b'\n'
             if key == self._owner.lower():
                 raise RuntimeError('grant unavailable')
-            state.update(state='working', run=None, workspace=wid, name=name)
+            state.update(state='working', phase='waiting', run=None, workspace=wid, name=name)
             self._worker = Thread(target=self._dispatch_job, args=(key,name,wid,head,task))
             try:
                 self._worker.start()
@@ -239,6 +250,37 @@ class Dashboard:
                 or self._request(self._owner, f'revoke {wid}') != []):
             raise RuntimeError('revoke unconfirmed')
 
+    def _observe(self, key, session, name, wid):
+        # Verify the bridge receipt with the scoped grant, not provider output.
+        if not (session / 'claimed').exists():
+            return None
+        try:
+            receipt = (session / 'accepted').read_bytes()
+        except FileNotFoundError:
+            return None
+        if not re.fullmatch(rb'[0-9a-f]{32}\n', receipt):
+            raise RuntimeError('invalid receipt')
+        rid = receipt[:-1].decode('ascii')
+        rows = self._request(key, f'status-run {rid}')
+        phases = 'accepted|running|stopping|unknown|completed|failed|cancelled|timed_out|denied'
+        match = len(rows) == 1 and re.fullmatch(f'status {rid} ({phases})', rows[0])
+        if not match:
+            raise RuntimeError('invalid run status')
+        with self._lock:
+            previous = self._dispatch['run']
+            if previous is None:
+                item = dict(name=name, workspace=wid, run=rid)
+                if (any(row['run'] == rid for row in self._claude_runs)
+                        or read_registry(self._runs_path, []) != self._claude_runs):
+                    raise RuntimeError('history conflict')
+                runs = [item, *self._claude_runs[:19]]
+                with replace_registry(self._runs_path, runs):
+                    self._claude_runs = runs
+            elif previous != rid:
+                raise RuntimeError('receipt changed')
+            self._dispatch.update(run=rid, phase=match[1])
+        return rid, match[1]
+
     def _dispatch_job(self, key, name, wid, head, task):
         state, run = 'unknown', None
         try:
@@ -251,24 +293,27 @@ class Dashboard:
                     with os.fdopen(os.open(session / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
                         f.write(data)
                 binary = self._binary.parent
-                self._invoke(self._claude, binary / 'raos-mcp', binary / 'dispatch-bridge',
-                             session, name, wid, head, task, self._stop)
-                # No provider text determines success. Require the trusted bridge receipt
-                # and a completed, matching daemon preview under the scoped grant.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    provider = pool.submit(self._invoke, self._claude, binary / 'raos-mcp',
+                                           binary / 'dispatch-bridge', session, name, wid, head, task, self._stop)
+                    while not wait([provider], timeout=.25).done:
+                        observed = self._observe(key, session, name, wid)
+                        if observed and observed[1] not in ('accepted', 'running', 'stopping'):
+                            break
+                    provider.result()
                 if not (session / 'claimed').exists():
                     state = 'failed'
                 else:
-                    receipt = (session / 'accepted').read_bytes()
-                    if not re.fullmatch(rb'[0-9a-f]{32}\n', receipt):
-                        raise RuntimeError('missing receipt')
-                    rid = receipt[:-1].decode('ascii')
                     deadline = monotonic() + 7
                     while monotonic() < deadline:
-                        result = self._request(key, f'status-run {rid}')
-                        if result in ([f'status {rid} {s}'] for s in ('failed','timed_out','denied','cancelled')):
+                        observed = self._observe(key, session, name, wid)
+                        if not observed:
+                            raise RuntimeError('missing receipt')
+                        rid, phase = observed
+                        if phase in ('failed', 'timed_out', 'denied', 'cancelled'):
                             state = 'failed'
                             break
-                        if result == [f'status {rid} completed']:
+                        if phase == 'completed':
                             preview = serve.run_preview(self._request(self._owner, f'preview {rid}'), rid)
                             if (preview['parent'], preview['target'], preview['changes']) == (wid, head, ['M note']):
                                 state, run = 'review', rid

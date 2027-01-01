@@ -375,6 +375,24 @@ test('only a current, URL-free Claude draft with a live nonce can reach confirma
   assert.deepEqual(prompts, []);
 });
 
+test('live and historical Claude runs open read-only without a provider or grant', async () => {
+  const {panel, ui, calls, replies, opened} = setup();
+  const binding = {name: claude.name, workspace: id, run};
+  replies.push({...ready, dispatch: {nonce, state:'working', phase:'running', ...binding}},
+    {...snapshot, claude_runs: [binding]});
+  await panel.refresh(workspace);
+  assert.match(ui('dispatch-status').textContent, /running/);
+  ui('dispatch-review').click();
+  await panel.refresh(workspace);
+  assert.equal(ui('claude-history').hidden, false);
+  ui('claude-open').click();
+  assert.deepEqual(opened, [binding, binding]);
+  assert.ok(calls.every(([method]) => method === 'GET'));
+  panel.lock();
+  assert.equal(ui('claude-history').hidden, true);
+  assert.equal(ui('claude-recent').value, '');
+});
+
 test('dispatch review opens only its own binding, even without recent history, and wipes on lock', async () => {
   const {panel, ui, replies, opened} = setup();
   const binding = {name: claude.name, workspace: head, run};

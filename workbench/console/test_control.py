@@ -163,6 +163,48 @@ class DashboardTest(unittest.TestCase):
         dashboard.action(['register', 'Ada'])
         return dashboard, wid, head
 
+    def test_live_binding_before_provider_returns_and_after_restart(self):
+        import threading
+        d, wid, head = self.workspace()
+        d.action(['external', 'claude', 'Visitor'])
+        accepted, finish = threading.Event(), threading.Event()
+        ids = []
+        def invoke(claude, mcp, bridge, session, name, wid, head, task, stop):
+            (session / 'claimed').touch(mode=0o600)
+            key = (session / 'key').read_bytes()
+            row, = d._request(key, f'run {wid} {head} 5000')
+            ids.append(row.split()[1])
+            pending = session / 'tmp'
+            pending.write_text(ids[0] + '\n')
+            pending.chmod(0o600)
+            pending.rename(session / 'accepted')
+            accepted.set()
+            finish.wait(6)
+            return True
+        d.enable_dispatch(self.binary, invoke)
+        self.addCleanup(d.close)
+        self.addCleanup(finish.set)
+        d.dispatch(dict(name='Visitor', nonce=d.snapshot()['dispatch']['nonce'],
+                        workspace=wid, head=head, task='private instruction'))
+        self.assertTrue(accepted.wait(2))
+        for _ in range(60):
+            status = d.snapshot()['dispatch']
+            if status['run']:
+                break
+            time.sleep(.03)
+        self.assertEqual(status['state'], 'working')
+        self.assertEqual(status['run'], ids[0])
+        self.assertIn(status['phase'], ('accepted','running','completed'))
+        finish.set()
+        d._worker.join(5)
+        self.assertEqual(d.snapshot()['dispatch']['state'], 'review')
+        d.action(['forget','claude','Visitor'])
+        fresh = self.open().snapshot()
+        self.assertNotIn('dispatch', fresh)
+        self.assertEqual(fresh['claude_runs'], [dict(name='Visitor', workspace=wid, run=ids[0])])
+        self.assertNotIn('private instruction', json.dumps(fresh))
+        self.assertEqual(len(ids), 1)
+
     def test_dispatch_confirms_terminal_failure_without_trusting_cli(self):
         d, wid, head = self.workspace()
         d.action(['external', 'claude', 'Visitor'])
