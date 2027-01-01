@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -IB
 """Foreground, single-owner Workbench session for the installed Linux package."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import fcntl
 import os
 from pathlib import Path
@@ -94,7 +94,11 @@ def service(root, owner):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state', type=Path, default=Path.home() / '.local/state/raos')
-    state = parser.parse_args().state
+    parser.add_argument('--claude', type=Path, help='enable explicit Claude dispatch using a trusted absolute CLI path')
+    args = parser.parse_args()
+    state = args.state
+    if args.claude and not args.claude.is_absolute():
+        parser.error('require an absolute Claude CLI path')
     os.umask(0o077)
     stopping = False
 
@@ -125,13 +129,17 @@ def main():
                 raise ValueError()
             seed(root, starter / 'note', b'Welcome to Workbench.\n')
         owner = (secrets.token_hex(32) + '\n').encode('ascii')
-        with service(root, owner) as (command, child):
+        with service(root, owner) as (command, child), ExitStack() as cleanup:
             # A prior launch may have committed the import before it was interrupted.
             if fresh:
                 if not command('list'):
                     command('create', 'starter')
                 private(initialized)
             controller = Dashboard(DAEMON, root, owner, dashboard, ledger)
+            if args.claude:
+                from claude_dispatch import invoke
+                controller.enable_dispatch(args.claude.resolve(strict=True), invoke)
+                cleanup.callback(controller.close)
             code = secrets.token_hex(32)
             with Console(root, owner, code, mux=BIN / 'raos-mux', dashboard=controller) as gateway:
                 if not stopping:

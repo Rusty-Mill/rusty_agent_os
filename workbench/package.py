@@ -66,6 +66,8 @@ def build(output, mill_archive, mux_archive=None, attest_cli=None):
             flow = HERE.parent / 'tools/flow'
             files.update({
                 'bin/workbench': HERE / 'launch.py',
+                'bin/dispatch-bridge': HERE / 'console/dispatch_bridge.py',
+                'console/claude_dispatch.py': HERE / 'console/claude_dispatch.py',
                 'bin/raos-mux': stage / 'mux/raos-mux',
                 'bin/attest-cli': attest_cli,
                 'console/control.py': HERE / 'console/control.py',

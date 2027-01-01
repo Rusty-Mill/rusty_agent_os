@@ -54,7 +54,13 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
   let snapshot, workspace, reading, writing, disabled, blocked;
   const selected = () => snapshot?.agents.find(agent => agent.name === profile.value);
   const task = ui('task'), brief = ui('brief');
+  const send = ui('dispatch'), progress = ui('dispatch-status');
+  const review = ui('dispatch-review');
+  const queued = 'Queued for Claude.';
+  let preparedNonce, submittedNonce;
   function clearBrief() {
+    preparedNonce = undefined;
+    send.disabled = true;
     brief.value = ui('hint').textContent = '';
     brief.hidden = true;
   }
@@ -77,13 +83,54 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     if (!snapshot || writing || recipient === null) return;
     brief.value = makeBrief(workspace, task.value, recipient);
     brief.hidden = !brief.value;
+    preparedNonce = snapshot.dispatch?.nonce;
+    render();
     ui('hint').textContent = brief.value ? 'Review and copy manually. Nothing sent or granted.'
       : 'Select a workspace and enter 1–800 characters without keys or control characters.';
+    if (!send.disabled) ui('hint').textContent = 'Review the task before sending to Claude. Nothing sent yet.';
+    if (preparedNonce && recipient?.provider === 'claude' && brief.value && unsafeTask()) {
+      ui('hint').textContent = 'Manual handoff only. Remove URLs and control characters to send to Claude.';
+    }
+  });
+
+  function unsafeTask() {
+    return /[\x80-\x9f]|:\/\/|\b(?:www\.|https?:|data:|mailto:|file:)/i.test(task.value);
+  }
+
+  function dispatchBody() {
+    const dispatch = snapshot?.dispatch;
+    if (!validId(dispatch?.nonce) || dispatch.nonce !== preparedNonce || dispatch.nonce === submittedNonce ||
+        !['idle', 'review', 'failed'].includes(dispatch.state) ||
+        unsafeTask() || recipient?.provider !== 'claude' || target.value !== recipient.name || !brief.value ||
+        brief.value !== makeBrief(workspace, task.value, recipient)) return null;
+    return {nonce: preparedNonce, name: recipient.name, workspace: workspace.id, head: workspace.head,
+      task: task.value.trim()};
+  }
+
+  function reviewBinding() {
+    const item = snapshot?.dispatch;
+    if (item?.state !== 'review' || !validName(item.name) || !validId(item.workspace) || !validId(item.run)) return null;
+    return {name: item.name, workspace: item.workspace, run: item.run};
+  }
+  review.addEventListener('click', () => {
+    const binding = reviewBinding();
+    if (!writing && binding) openRun(binding);
   });
 
   function render() {
     const agent = selected();
     const busy = !snapshot || Boolean(writing);
+    send.hidden = progress.hidden = !snapshot?.dispatch;
+    send.disabled = busy || !dispatchBody();
+    review.hidden = !reviewBinding();
+    review.disabled = busy;
+    const state = snapshot?.dispatch?.state;
+    progress.textContent = !state || state === 'idle' ? ''
+      : state === 'working' ? 'Claude is working…'
+      : !review.hidden ? 'Claude run ready for manual review.'
+      : state === 'failed' ? 'Claude dispatch failed. Check the timeline.'
+      : 'Claude outcome unknown. Check the timeline before restarting Workbench.';
+    if (state && state !== 'idle' && ui('status').textContent === queued) ui('status').textContent = '';
     ui('forget').disabled = busy || !recipient;
     ui('prepare').disabled = busy || recipient === null;
     ui('external-register').disabled = externalName.disabled = provider.disabled = target.disabled = busy;
@@ -120,7 +167,10 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     blocked = disabled = false;
     delete ui('evidence').dataset.state;
     ui('panel').hidden = true;
+    send.hidden = progress.hidden = review.hidden = true;
+    progress.textContent = '';
     ui('external').open = false;
+    submittedNonce = undefined;
     task.value = '';
     clearBrief();
     ui('panel').open = true;
@@ -156,6 +206,7 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
         if (!validExternal(item) || names.has(item.name)) throw new Error();
         names.add(item.name);
       }
+      if (brief.value && preparedNonce !== value.dispatch?.nonce) clearBrief();
       snapshot = {...value, external};
       if (recipient && !external.some(a => a.name === recipient.name && a.provider === recipient.provider)) {
         recipient = null;
@@ -187,12 +238,22 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     const agent = action === 'forget' ? recipient
       : action === 'external' ? {name: externalName.value, provider: provider.value}
       : action === 'register' ? {name: name.value} : selected();
-    const path = actionPath(action, agent, workspace);
+    const body = action === 'dispatch' ? dispatchBody() : undefined;
+    if (action === 'dispatch' && !body) return;
+    const path = body ? `${base}/dispatch` : actionPath(action, agent, workspace);
     if (!snapshot || writing || !path) return;
     if ((action === 'register' || action === 'external') &&
         [...snapshot.agents, ...snapshot.external].some(a => a.name === agent.name)) {
       ui('status').textContent = 'That name is already registered. Choose a different name.';
       return;
+    }
+    if (body) {
+      if (!ask(`Send to Claude as ${body.name}? This may use your paid account.\n` +
+          `Workspace ${body.workspace}\nHead ${body.head}\n` +
+          'Claude receives the task, IDs and metadata. Local CLI instructions may also apply. Allow one edit-note (5000 ms worker limit), ' +
+          `manual review, no promotion.\n\nTask:\n${body.task}`)) return;
+      submittedNonce = body.nonce;
+      clearBrief();
     }
     if (action === 'forget') {
       if (!ask(`Forget external profile ${agent.name} (${agent.provider})? This does not revoke MCP access.`)) return;
@@ -207,12 +268,13 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     ui('status').textContent = 'Waiting for Workbench…';
     try {
       const result = await withDeadline(controller, action === 'sync' ? 35000 : 12000,
-        signal => request(path, signal, 'POST'));
+        signal => request(path, signal, 'POST', body));
       if (writing !== controller) return;
       if (result.ok !== true || (action === 'run' && !validId(result.run))) throw new Error();
       if (action === 'external') externalName.value = '';
       if (action === 'register') name.value = '';
       ui('status').textContent = {
+        dispatch: queued,
         forget: `Forgot ${agent?.name} (${agent?.provider}).`,
         external: `Registered ${agent?.name} (${agent?.provider}). No access granted.`,
         register: `Registered ${agent?.name}.`,
@@ -224,13 +286,19 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
       // Never re-enable actions against pre-mutation permissions.
       writing = snapshot = null;
       if (action === 'forget') recipient = null;
-      await refresh(workspace, externalAction ? profile.value : agent?.name, result.run);
+      await refresh(workspace, externalAction || body ? profile.value : agent?.name, body ? undefined : result.run);
     } catch (error) {
       if (writing !== controller) return;
       if (error?.message === 'unauthenticated') return denied();
       writing = snapshot = null;
       blocked = true;
       render();
+      if (body) {
+        ui('status').textContent = error?.status === 409
+          ? 'Dispatch refused. Refresh and check the profile and workspace head.'
+          : 'Claude outcome unknown. Check the timeline and refresh the dashboard.';
+        return;
+      }
       if (externalAction) {
         ui('status').textContent = error?.status === 409
           ? 'Request refused. Refresh and check the profile name and provider.'
@@ -251,7 +319,7 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     event.preventDefault();
     return submit('register');
   });
-  for (const action of ['grant', 'run', 'revoke', 'sync', 'forget']) {
+  for (const action of ['grant', 'run', 'revoke', 'sync', 'forget', 'dispatch']) {
     ui(action).addEventListener('click', () => submit(action));
   }
   ui('open').addEventListener('click', () => {

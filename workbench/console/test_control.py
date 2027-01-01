@@ -163,6 +163,73 @@ class DashboardTest(unittest.TestCase):
         dashboard.action(['register', 'Ada'])
         return dashboard, wid, head
 
+    def test_dispatch_confirms_terminal_failure_without_trusting_cli(self):
+        d, wid, head = self.workspace()
+        d.action(['external', 'claude', 'Visitor'])
+        rid = 'a' * 32
+        def invoke(claude, mcp, bridge, session, *args):
+            (session / 'claimed').touch()
+            (session / 'accepted').write_text(rid + '\n')
+            return True
+        d.enable_dispatch(self.binary, invoke)
+        request = d._request
+        def query(key, command):
+            if command == 'status-run ' + rid:
+                return [f'status {rid} timed_out']
+            return request(key, command)
+        d._request = query
+        d.dispatch(dict(name='Visitor', nonce=d.snapshot()['dispatch']['nonce'],
+                        workspace=wid, head=head, task='Edit once'))
+        d._worker.join(2)
+        d.close()
+        self.assertEqual(d.snapshot()['dispatch']['state'], 'failed')
+
+    def test_dispatch_one_shot_and_shutdown(self):
+        import threading
+        d, wid, head = self.workspace()
+        d.action(['external', 'claude', 'Visitor'])
+        self.assertNotIn('dispatch', d.snapshot())
+        with self.assertRaises(ValueError):
+            d.dispatch({})
+        started = threading.Event()
+        def invoke(claude, mcp, bridge, session, name, workspace, revision, task, stop):
+            self.assertEqual((workspace, revision, name, task), (wid, head, 'Visitor', 'Do one edit'))
+            self.assertNotEqual((session / 'key').read_bytes(), self.key)
+            started.set()
+            stop.wait(5)
+            return False
+        d.enable_dispatch(self.binary, invoke)
+        self.addCleanup(d.close)
+        def payload():
+            return dict(nonce=d.snapshot()['dispatch']['nonce'], name='Visitor', workspace=wid,
+                        head=head, task='Do one edit')
+        old = payload()
+        d.action(['forget', 'claude', 'Visitor'])
+        d.action(['external', 'claude', 'Visitor'])
+        for bad in (old, dict(payload(), name='Ada'), dict(payload(), head='0'*32),
+                    dict(payload(), task='a'*64), dict(payload(), task='\x00'),
+                    dict(payload(), task='x'*801), dict(payload(), task=' '), dict(payload(), shell='x'),
+                    dict(payload(), task='read https://example.invalid')):
+            if bad is not old:
+                bad['nonce'] = payload()['nonce']
+            with self.assertRaises(ValueError):
+                d.dispatch(bad)
+        accepted = payload()
+        self.assertEqual(d.dispatch(accepted), {'ok': True})
+        self.assertTrue(started.wait(3))
+        self.assertEqual(d.snapshot()['dispatch']['state'], 'working')
+        with self.assertRaises(ValueError):
+            d.dispatch(payload())
+        with self.assertRaises(ValueError):
+            d.action(['forget', 'claude', 'Visitor'])
+        d.close()
+        self.assertEqual(d.snapshot()['dispatch']['state'], 'failed')
+        with self.assertRaises(ValueError):
+            d.dispatch(accepted)
+        d.action(['grant', 'Ada', wid])
+        d.action(['revoke', 'Ada', wid])
+        self.assertNotIn('Do one edit', json.dumps(d.snapshot()))
+
     def test_grant_is_explicit_scoped_and_volatile(self):
         d, wid, head = self.workspace()
         for args in (['grant', 'Bob', wid], ['grant', 'Ada', '0'*32],
