@@ -55,7 +55,7 @@ def launch(a,packet,stem='files',magic=b'FIL1'):
                 if exchange(proc,4) != b'H\1H\2':
                     raise SystemExit('launch refused')
                 if a.cut:
-                    marker = b'CUT AFTER DATA\n' if stem=='workspace' and a.action=='exchange' else b'CUT AFTER BLOCK\n'
+                    marker = b'CUT AFTER DATA\n' if stem=='workspace' and a.action in ('exchange','snapshot') else b'CUT AFTER BLOCK\n'
                     if exchange(proc,len(marker))!=marker:
                         raise SystemExit('cut missing')
                     raise SystemExit('interrupted')

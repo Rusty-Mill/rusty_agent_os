@@ -114,6 +114,21 @@ fn request(dir: &mut Directory, id: u8, cmd: u32) -> u32 {
             }
             return n as u32 * 4;
         }
+    } else if matches!(cmd, 10..=12) {
+        let slot = input(11);
+        if !(1..=3).contains(&slot) {
+            return BAD;
+        }
+        // Owner comes from the authenticated message, never the request body.
+        let key = (15 << 60) | (1 << 32) | (u64::from(id) << 16) | (u64::from(slot) << 8);
+        let part = match cmd {
+            10 => 0,
+            11 => 1,
+            _ if input(12) < 8 => input(12) + 2,
+            _ => return BAD,
+        };
+        let reply = trap(key | u64::from(part));
+        return if reply >> 32 == 1 { reply as u32 } else { IO };
     } else if cmd == 9 {
         let mut pair = [0; 2];
         for (j, index) in pair.iter_mut().enumerate() {
