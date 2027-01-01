@@ -414,12 +414,12 @@ class DashboardTest(unittest.TestCase):
         service = serve.service
         starts = []
 
-        def ambiguous(path, key, command):
+        def ambiguous(path, key, command, *, daemon):
             if command.startswith('run '):
                 starts.append(command)
                 self.assertTrue(key != self.key)
                 return ['run ' + 'a'*32, 'unexpected']
-            return service(path, key, command)
+            return service(path, key, command, daemon=daemon)
 
         with patch('serve.service', ambiguous):
             with self.assertRaises(RuntimeError):
@@ -480,10 +480,10 @@ class DashboardTest(unittest.TestCase):
         d.action(['grant', 'Ada', wid])
         service = serve.service
 
-        def busy(path, key, command):
+        def busy(path, key, command, *, daemon):
             if command.startswith(('run ', 'revoke ')):
                 raise serve.Denied(409, 'busy')
-            return service(path, key, command)
+            return service(path, key, command, daemon=daemon)
 
         with patch('serve.service', busy), self.assertRaises(ValueError):
             d.action(['run', 'Ada', wid, head])

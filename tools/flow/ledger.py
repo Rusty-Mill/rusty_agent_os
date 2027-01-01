@@ -127,7 +127,7 @@ class Ledger:
             raise RuntimeError('ledger changed outside record')
         return manifest['entries']
 
-    def _verify(self, entries, count):
+    def _verify(self, entries, count, observations=None):
         queries = [dict(op='get', id=item['receipt']['ids'][1]) for item in entries.values()]
         report, *results = self._call(dict(op='verify'), *queries)
         # attest/1: two declarations (2 records each), then evidence, assertion, commit.
@@ -150,7 +150,22 @@ class Ledger:
                     or evidence['source'] != 'urn:sha256:' + digest
                     or sha256(payload).hexdigest() != digest or json.loads(payload)['key'] != key):
                 raise RuntimeError('Attest receipt does not match stored observation')
+            if observations is not None:
+                observations[key] = json.loads(payload)['facts']
         return report
+
+    def observations(self, keys, *, absent=()):
+        """Read existing verified observations only. Never create a missing key."""
+        with self._locked():
+            entries = self._load()
+            if any(key in entries for key in absent):
+                raise ValueError('unexpected observation')
+            selected = {key: entries[key] for key in keys}
+            if not selected:
+                raise ValueError('no observations selected')
+            result = {}
+            self._verify(selected, len(entries), result)
+            return result
 
     def verify(self) -> dict:
         with self._locked():

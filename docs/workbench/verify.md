@@ -67,20 +67,22 @@ same-UID code; never share this account or directory with workloads or copy
 in agent reports. This is local evidence, not a signature or daemon attestation.
 
 From the trusted Bash controller, with tracing and auto-export off, `$run` the
-service directory and `$id` the completed run ID, obtain the first line directly
+service directory, `$daemon` the trusted absolute path to the running `raosd`
+executable and `$id` the completed run ID, obtain the first line directly
 from the owner CLI. Check the second line and refuse extra lines:
 
 ```bash
 set +ax
 receipts=$(mktemp -d) || exit 1
-preview=$(printf '%s\n' "$owner_key" | raosd preview "$run" "$id") || exit 1
+preview=$(printf '%s\n' "$owner_key" | "$daemon" preview "$run" "$id") || exit 1
 header=${preview%%$'\n'*}
 [[ ${preview#*$'\n'} == 'M src/main.rs' ]] || exit 1
 read -r tag rid parent checkpoint child rest <<<"$header"
 [[ $tag == preview && $rid == "$id" && $child =~ ^[a-f0-9]{32}$ ]] || exit 1
 python3 -IB workbench/verify_candidate.py "$base" "$run/workspaces/$child/tree" \
   --review "$receipts" "$header" || exit 1
-printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" --receipts "$receipts"
+printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" \
+  --daemon "$daemon" --receipts "$receipts"
 ```
 
 Only a successful check creates `<run-id>.json` (0600, no replacement) in

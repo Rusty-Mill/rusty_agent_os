@@ -1,17 +1,23 @@
 """Disposable offline Workbench experiment. Exit status is transport only."""
 import argparse
+from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
 import re
 import selectors
 import shutil
+import socket
 import stat
 import subprocess as sp
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+MAX_SOURCE = 4 << 20
+MAX_ENTRIES = 512
+HEADROOM = 256 << 20
 TARGET = 'x86_64-unknown-linux-gnu'
 PILOT = 'a98a487a9a4cf430d4a668fdbd2537c3292336072dfe3011a1d6ff26939266f9'
 PINS = {'kernel': 'ed8f0dbdbefe3994093937f5ee934818ae902b88cb0b6bc423811c10d55b87b0',
@@ -20,12 +26,12 @@ PINS = {'kernel': 'ed8f0dbdbefe3994093937f5ee934818ae902b88cb0b6bc423811c10d55b8
 
 def snapshot(root):
     files = {}
-    remaining = 4 << 20
+    remaining = MAX_SOURCE
     entries = 0
     for folder, dirs, names, fd in os.fwalk(root, follow_symlinks=False):
         rel = Path(folder).relative_to(root)
         entries += len(dirs) + len(names)
-        if entries > 512 or len(rel.parts) > 12:
+        if entries > MAX_ENTRIES or len(rel.parts) > 12:
             raise ValueError('package too large')
         for name in dirs + names:
             if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}', name) or name in ('target', '__pycache__'):
@@ -60,7 +66,107 @@ def sandbox_asset(assets):
     return data
 
 
-def image(tmp, assets, rust, files, pilot):
+def runtime_files(rust):
+    for name in ('rustc', 'cargo', 'rustdoc'):
+        yield ('rust/bin/' + name, rust / 'bin' / name, True)
+    target = f'lib/rustlib/{TARGET}'
+    for pattern in ('lib/libLLVM.so.*', 'lib/librustc_driver*.so', target + '/lib/*.*'):
+        libraries = sorted(rust.glob(pattern))
+        if not libraries:
+            raise SystemExit('BuildVM preflight: Rust libraries')
+        for lib in libraries:
+            yield (Path('rust') / lib.relative_to(rust), lib, False)
+    for name in ('rust-lld', 'gcc-ld/ld.lld'):
+        linker = target + '/bin/' + name
+        yield ('rust/' + linker, rust / linker, True)
+    for name in ('libdl.so.2', 'librt.so.1', 'libpthread.so.0', 'libcap-ng.so.0', 'Scrt1.o', 'crti.o', 'crtn.o'):
+        yield ('usr/lib64/' + name, Path('/usr/lib64') / name, False)
+    yield ('usr/bin/drop', Path('/usr/bin/setpriv'), True)
+    yield ('usr/bin/cc', HERE / 'cc', True)
+    yield ('init', HERE / 'init', True)
+    yield ('driver/exercise.py', HERE / 'exercise.py', False)
+
+
+def scratch_budget(assets, rust):
+    # The source isn't known at SEND. Budget the full accepted package, both
+    # guard copies and the logical size of every runtime file (including links).
+    runtime = list(runtime_files(rust))
+    payload = MAX_SOURCE + 2 * (assets / 'raos-sandbox').stat().st_size
+    payload += sum(source.stat().st_size for _, source, _ in runtime)
+    # Count parent directories conservatively, plus scratch/overlay, guard,
+    # pilot, source and the boot file. Allow 4 KiB per newc header and path.
+    entries = MAX_ENTRIES + 9 + sum(len(Path(name).parts) for name, _, _ in runtime)
+    archive = (assets / 'base.cpio').stat().st_size + payload + 4096 * entries
+    return payload, archive, entries
+
+
+def check_space(scratch, budget, *, overlay_present=False):
+    payload, archive, entries = budget
+    try:
+        info = os.statvfs(scratch)
+    except OSError:
+        raise SystemExit('BuildVM preflight: scratch capacity unavailable') from None
+    unit = info.f_frsize
+    if unit <= 0:
+        raise SystemExit('BuildVM preflight: scratch capacity unavailable')
+    needed = archive + HEADROOM + unit
+    if not overlay_present:
+        needed += payload + entries * unit
+    available = info.f_bavail * unit
+    if available < needed:
+        mib = 1 << 20
+        raise SystemExit(f'BuildVM preflight: scratch space need {(needed + mib - 1) // mib} MiB '
+                         f'have {available // mib} MiB')
+    if info.f_files and info.f_favail < (1 if overlay_present else entries):
+        raise SystemExit('BuildVM preflight: scratch inodes insufficient')
+
+
+def prerequisites(assets, scratch):
+    try:
+        if not all((assets / name).is_file() for name in ('raos-sandbox', 'raos-sandbox.sha256')):
+            raise ValueError
+        sandbox_asset(assets)
+    except (OSError, ValueError):
+        raise SystemExit('BuildVM preflight: sandbox helper or checksum') from None
+    qemu = shutil.which('qemu-system-x86_64')
+    if not qemu or not Path(qemu).is_file():
+        raise SystemExit('BuildVM preflight: QEMU')
+    home = os.environ.get('RUSTUP_HOME')
+    if not home or not Path(home).is_absolute():
+        raise SystemExit('BuildVM preflight: Rust RUSTUP_HOME')
+    rust = Path(home).resolve() / 'toolchains' / ('stable-' + TARGET)
+    for name, source, _ in runtime_files(rust):
+        if not source.is_file() or not source.stat().st_size or not os.access(source, os.R_OK):
+            label = 'Rust toolchain' if str(name).startswith('rust/') else 'guest runtime'
+            raise SystemExit('BuildVM preflight: ' + label)
+    if not Path('/usr/bin/cpio').is_file() or not os.access('/usr/bin/cpio', os.X_OK):
+        raise SystemExit('BuildVM preflight: cpio')
+    if not os.access(scratch, os.W_OK | os.X_OK) or not scratch.is_dir():
+        raise SystemExit('BuildVM preflight: scratch')
+    check_space(scratch, scratch_budget(assets, rust))
+    return rust, Path(qemu).resolve()
+
+
+@contextmanager
+def staging_slot(scratch):
+    # One Linux abstract name per device, even across installations and scratch
+    # directories. Never listen, send data or leave a lock file behind.
+    try:
+        device = scratch.stat().st_dev
+        guard = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        raise SystemExit('BuildVM preflight: scratch lock unavailable') from None
+    with guard:
+        try:
+            guard.bind(f'\0raos-buildvm-stage-v1-{device}')
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise SystemExit('BuildVM preflight: scratch filesystem busy') from None
+            raise SystemExit('BuildVM preflight: scratch lock unavailable') from None
+        yield guard.fileno()
+
+
+def image(tmp, assets, rust, files, pilot, guard):
     tree = tmp / 'overlay'
     tree.mkdir()
 
@@ -78,23 +184,11 @@ def image(tmp, assets, rust, files, pilot):
     put('guard/helper', sandbox, True)
     for name, data in files.items():
         put('source/' + name, data)
-    for name in ('rustc', 'cargo', 'rustdoc'):
-        put('rust/bin/' + name, rust / 'bin' / name, True)
-    target = f'lib/rustlib/{TARGET}'
-    for pattern in ('lib/libLLVM.so.*', 'lib/librustc_driver*.so', target + '/lib/*.*'):
-        for lib in rust.glob(pattern):
-            put(Path('rust') / lib.relative_to(rust), lib)
-    for name in ('rust-lld', 'gcc-ld/ld.lld'):
-        linker = target + '/bin/' + name
-        put('rust/' + linker, rust / linker, True)
-    for name in ('libdl.so.2', 'librt.so.1', 'libpthread.so.0', 'libcap-ng.so.0', 'Scrt1.o', 'crti.o', 'crtn.o'):
-        put('usr/lib64/' + name, Path('/usr/lib64') / name)
-    put('usr/bin/drop', '/usr/bin/setpriv', True)
-    put('usr/bin/cc', HERE / 'cc', True)
-    put('init', HERE / 'init', True)
-    put('driver/exercise.py', HERE / 'exercise.py')
+    for name, source, executable in runtime_files(rust):
+        put(name, source, executable)
     if pilot:
         put('pilot', b'')
+    check_space(tmp, scratch_budget(assets, rust), overlay_present=True)
     boot = tmp / 'boot.cpio'
     shutil.copyfile(assets / 'base.cpio', boot)
     names = []
@@ -104,7 +198,8 @@ def image(tmp, assets, rust, files, pilot):
         names.append(str(p.relative_to(tree)))
     with boot.open('ab') as out:
         sp.run(['/usr/bin/cpio', '--quiet', '-o', '-H', 'newc', '--owner=0:0'], cwd=tree,
-               input=('\n'.join(names) + '\n').encode(), stdout=out, check=True)
+               input=('\n'.join(names) + '\n').encode(), stdout=out, check=True,
+               pass_fds=(guard,))  # An orphaned archive writer must still exclude peers.
     return boot
 
 
@@ -125,26 +220,39 @@ def collect(vm, deadline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('assets', 'scratch', 'package'):
+    for key in ('assets', 'scratch'):
         parser.add_argument(key, type=Path)
+    parser.add_argument('package', type=Path, nargs='?')
     parser.add_argument('--pilot', action='store_true')
+    parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
+    if args.check_only == (args.package is not None) or args.check_only and args.pilot:
+        parser.error('provide a package or --check-only')
     scratch = args.scratch.resolve(strict=True)
     if not os.getuid() or scratch.stat().st_uid != os.getuid() or scratch.stat().st_mode & 0o077:
         parser.error('need private scratch and non-root user')
     assets = args.assets.resolve(strict=True)
+    with staging_slot(scratch) as guard:
+        run_locked(args, parser, scratch, assets, guard)
+
+
+def run_locked(args, parser, scratch, assets, guard):
     for name, pin in PINS.items():
-        if hashlib.sha256((assets / name).read_bytes()).hexdigest() != pin:
-            parser.error('unexpected ' + name)
+        path = assets / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != pin:
+            raise SystemExit('BuildVM preflight: ' + name)
+    rust, qemu = prerequisites(assets, scratch)
+    if args.check_only:
+        print('BuildVM ready')
+        return
     files, digest = snapshot(args.package)
     if args.pilot and digest != PILOT:
         parser.error('pilot requires clean 9607b89 Workbench')
-    rust = Path(os.environ['RUSTUP_HOME']).resolve() / 'toolchains' / ('stable-' + TARGET)
-    qemu = Path(shutil.which('qemu-system-x86_64')).resolve()
+    check_space(scratch, scratch_budget(assets, rust))
     with tempfile.TemporaryDirectory(dir=scratch) as name:
         tmp = Path(name)
-        boot = image(tmp, assets, rust, files, args.pilot)
+        boot = image(tmp, assets, rust, files, args.pilot, guard)
         print('package sha256', digest, 'files', len(files), flush=True)
         print('UNTRUSTED guest output (not a verdict):', flush=True)
         start = time.monotonic()

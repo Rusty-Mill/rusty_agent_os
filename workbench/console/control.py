@@ -367,7 +367,7 @@ class Dashboard:
 
     def _request(self, key, command):
         try:
-            return serve.service(self._root / 'control.sock', key, command)
+            return serve.service(self._root / 'control.sock', key, command, daemon=self._binary)
         except serve.Denied as error:
             if error.status == 409 and error.code in ('busy', 'stale_revision'):
                 raise Conflict() from None

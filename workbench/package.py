@@ -24,7 +24,23 @@ ASSETS = (
 )
 
 
-def build(output, mill_archive, mux_archive=None, attest_cli=None):
+# Preserve the relative imports of the trusted source layout. Never recurse
+# into a checkout: it may also contain test fixtures or private sessions.
+CODING_ASSETS = (
+    'workbench/console/decision.py', 'workbench/console/claude_dispatch.py',
+    'tools/buildvm/run.py', 'tools/buildvm/init', 'tools/buildvm/cc', 'tools/buildvm/exercise.py',
+    'tools/flow/start.py', 'tools/flow/controller.py', 'tools/flow/proposal.py',
+    'tools/flow/coding_cli.py', 'tools/flow/coding_dispatch.py', 'tools/flow/coding_task.py',
+    'tools/flow/ledger.py', 'tools/flow/attest_events.py', 'tools/flow/check_promotion.py',
+    'tools/flow/coding_history.py', 'tools/flow/history_view.py', 'tools/flow/review.py',
+    'tools/flow/ui/index.html', 'tools/flow/ui/review.css', 'tools/flow/ui/review.js',
+    'tools/flow/ui/history.css', 'tools/flow/bridge.py', 'tools/flow/mcp_patch.py',
+)
+
+
+def build(output, mill_archive, mux_archive=None, attest_cli=None, *, coding=False):
+    if coding and not mux_archive:
+        raise ValueError('coding requires the full owner runtime')
     if (mux_archive is None) != (attest_cli is None):
         raise ValueError('provide both --mux-archive and --attest-cli')
     # Keep build products out of both the checkout and any active installation.
@@ -78,10 +94,19 @@ def build(output, mill_archive, mux_archive=None, attest_cli=None):
                 'licenses/mux-MIT': stage / 'mux/LICENSE-MIT',
                 'licenses/mux-APACHE': stage / 'mux/LICENSE-APACHE',
             })
+        directories = ['bin', 'mcp', 'console', 'licenses']
+        if coding:
+            subprocess.run(['rustc', '--edition=2021', '-O', 'tools/patchlab/main.rs',
+                            '-o', stage / 'patchlab'], cwd=HERE.parent, check=True)
+            files['bin/patchlab'] = stage / 'patchlab'
+            files['bin/raos-patch-mcp'] = native / 'raos-patch-mcp'
+            files.update({name: HERE.parent / name for name in CODING_ASSETS})
+            directories.extend(sorted({str(parent) for name in CODING_ASSETS
+                                       for parent in Path(name).parents if parent != Path('.')}))
         archive = stage / "workbench.tar"
         with tarfile.open(archive, "x", format=tarfile.USTAR_FORMAT) as tar:
             # Fresh headers give fixed ownership and time, independent of source metadata.
-            for name in ("bin", "mcp", "console", "licenses"):
+            for name in directories:
                 entry = tarfile.TarInfo(name)
                 entry.type = tarfile.DIRTYPE
                 entry.mode = 0o700
@@ -103,7 +128,10 @@ if __name__ == "__main__":
                         help="trusted pinned Rusty Mill source tar (or RAOS_MILL_ARCHIVE)")
     parser.add_argument('--mux-archive', type=Path, help='pinned Mux tar for the full owner runtime')
     parser.add_argument('--attest-cli', type=Path, help='trusted absolute Rusty Attest executable to bundle')
+    parser.add_argument('--coding', action='store_true', help='include the supervised coding preview')
     args = parser.parse_args()
+    if args.coding and not (args.mux_archive and args.attest_cli):
+        parser.error('coding requires --mux-archive and --attest-cli')
     if bool(args.mux_archive) != bool(args.attest_cli):
         parser.error('provide both --mux-archive and --attest-cli')
     if args.attest_cli:
@@ -115,4 +143,4 @@ if __name__ == "__main__":
     if not args.mill_archive or not args.mill_archive.is_file():
         parser.error("provide --mill-archive or RAOS_MILL_ARCHIVE pointing to the pinned source tar")
     os.umask(0o077)
-    build(args.output, args.mill_archive, args.mux_archive, args.attest_cli)
+    build(args.output, args.mill_archive, args.mux_archive, args.attest_cli, coding=args.coding)

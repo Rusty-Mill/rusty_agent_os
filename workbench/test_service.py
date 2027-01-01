@@ -39,8 +39,8 @@ class Service(unittest.TestCase):
         return subprocess.run([self.binary, op, self.root, *args], input=self.key,
                               capture_output=True, timeout=5)
 
-    def start(self):
-        process = subprocess.Popen([self.binary, "serve", self.root],
+    def start(self, *, pass_fds=()):
+        process = subprocess.Popen([self.binary, "serve", self.root], pass_fds=pass_fds,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
         self.addCleanup(self.reap, process)
@@ -1522,6 +1522,54 @@ class Service(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"configuration", result.stderr)
         self.assertFalse(self.socket.exists())
+
+    def test_peer_refuses_same_user_listener_without_sending(self):
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.socket))
+            self.socket.chmod(0o600)
+            listener.listen()
+            listener.settimeout(3)
+            with subprocess.Popen([self.binary, 'status', self.root], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                client.stdin.write(self.key)
+                client.stdin.close()
+                with listener.accept()[0] as conn:
+                    conn.settimeout(3)
+                    count = len(conn.recv(256))
+                self.assertNotEqual(client.wait(timeout=3), 0)
+                self.assertEqual(count, 0, 'unverified peer received request bytes')
+                self.assertIn(b'untrusted management peer', client.stderr.read())
+
+    def test_peer_refuses_another_install(self):
+        self.start()
+        copy = self.root / 'other-raosd'
+        copy.write_bytes(self.binary.read_bytes())
+        copy.chmod(0o700)
+        result = subprocess.run([copy, 'stop', self.root], input=self.key,
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'untrusted management peer', result.stderr)
+        self.assertEqual(self.ok('stop'), 'stopping\n')
+
+    def test_peer_refuses_redirect_to_other_state(self):
+        other = self.root / 'other'
+        other.mkdir(mode=0o700)
+        # Holding an unrelated inherited directory is not a service lock.
+        descriptor = os.open(other, os.O_DIRECTORY)
+        try:
+            self.start(pass_fds=(descriptor,))
+        finally:
+            os.close(descriptor)
+        redirected = other / 'control.sock'
+        self.socket.rename(redirected)
+        try:
+            result = subprocess.run([self.binary, 'status', other], input=self.key,
+                                    capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'untrusted management peer', result.stderr)
+        finally:
+            redirected.rename(self.socket)
+        self.assertEqual(self.ok('stop'), 'stopping\n')
 
     def test_private_socket_and_client_path_checks(self):
         self.start()

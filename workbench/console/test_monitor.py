@@ -27,7 +27,7 @@ class MonitorTest(unittest.TestCase):
         self.browser_code = secrets.token_hex(32)
 
     def console(self, **kwargs):
-        server = serve.Console(self.root, self.key, self.browser_code, **kwargs)
+        server = serve.Console(self.root, self.key, self.browser_code, daemon=getattr(self, 'binary', None), **kwargs)
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
@@ -56,7 +56,7 @@ class MonitorTest(unittest.TestCase):
         self.start_daemon()
         _, wid, head, _ = self.cli('create', 'example').split()
         key = self.cli('grant', wid, '60').encode()
-        row, = serve.service(self.root / 'control.sock', key, f'run {wid} {head} 5000')
+        row, = serve.service(self.root / 'control.sock', key, f'run {wid} {head} 5000', daemon=self.binary)
         run = row.split()[1]
         for _ in range(100):
             if self.cli('status-run', run).strip() == f'status {run} failed':
@@ -136,7 +136,7 @@ for line in sys.stdin:
         state = 'unknown'
         calls = []
 
-        def query(_socket, _key, command, *, deadline):
+        def query(_socket, _key, command, *, deadline, daemon):
             calls.append(command)
             if command == f'status-run {run}':
                 return [f'status {run} {state}']

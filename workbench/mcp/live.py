@@ -24,7 +24,7 @@ class Live(test_service.Service):
         return key
 
     def check_console(self, run, parent, head, checkpoint, child, output, tool, *changes):
-        rows = serve.service(self.socket, self.key, f'events {parent} 0')
+        rows = serve.service(self.socket, self.key, f'events {parent} 0', daemon=self.binary)
         page = serve.timeline(rows, parent, 0)
         events = [row for row in page['events'] if row.get('run') == run]
         expected = [row for row in self.events(parent) if row.get('run') == run]
@@ -32,7 +32,7 @@ class Live(test_service.Service):
                                   for row in expected])
         self.assertEqual(events[0]['tool'], tool)
         self.assertEqual(events[-1]['output_revision'], output)
-        rows = serve.service(self.socket, self.key, f'preview {run}')
+        rows = serve.service(self.socket, self.key, f'preview {run}', daemon=self.binary)
         preview = serve.run_preview(rows, run)
         self.assertEqual((preview['parent'], preview['target'], preview['checkpoint'],
                           preview['child'], preview['output'], preview['changes']),
@@ -81,7 +81,7 @@ class Live(test_service.Service):
         _, wid, head, _ = self.ok('create', 'wb').split()
         key = self.agent_file(self.ok(grant, wid, '60').encode())
         code = secrets.token_hex(32)
-        with serve.Console(self.root, self.key, code) as gateway:
+        with serve.Console(self.root, self.key, code, daemon=self.binary) as gateway:
             thread = threading.Thread(target=gateway.serve_forever, args=(.02,))
             thread.start()
 
