@@ -25,12 +25,12 @@ def exchange(proc, count):
     return bytes(result)
 
 
-def launch(a,packet,stem='files',magic=b'FIL1'):
+def launch(a,packet,stem='files',magic=b'FIL1',*,grant=True):
     ids = [41,83,96,97]
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         manifest = folder/'files.directory'
-        manifest.write_bytes(magic+bytes([41,8,0,4])+b'FILE'+b''.join(bytes([i,8,1,0])+bytes(4) for i in ids[1:]))
+        manifest.write_bytes(magic+bytes([41,8,0,4])+b'FILE'+b''.join(bytes([i,8,int(grant or i!=a.id),0])+bytes(4) for i in ids[1:]))
         client = folder/'client.elf'
         image = bytearray((a.bundle/'fileprobe.elf').read_bytes())
         base = image.index(bytes.fromhex('ab73c13400000000'),8192)+8
@@ -55,7 +55,7 @@ def launch(a,packet,stem='files',magic=b'FIL1'):
                 if exchange(proc,4) != b'H\1H\2':
                     raise SystemExit('launch refused')
                 if a.cut:
-                    marker = b'CUT AFTER DATA\n' if stem=='workspace' and a.action in ('exchange','snapshot') else b'CUT AFTER BLOCK\n'
+                    marker = b'CUT AFTER DATA\n' if stem=='workspace' and a.action in ('exchange','snapshot','restore') else b'CUT AFTER BLOCK\n'
                     if exchange(proc,len(marker))!=marker:
                         raise SystemExit('cut missing')
                     raise SystemExit('interrupted')
@@ -71,6 +71,8 @@ def launch(a,packet,stem='files',magic=b'FIL1'):
                 proc.kill()
         trace_bytes = trace.read_bytes()
         words = [int(w,16) for w in re.findall(rb'v=81 .*cpl=3 .*SP=001b:0000000000022... .*\nRAX=(9[0-9a-f]{15})',trace_bytes)]
+        if not grant and code==30 and not words:
+            raise SystemExit('FILE permission denied')
         if len(words)!=1 or words[0]>>32 != 0x90010002|(a.id<<8):
             raise SystemExit('no matching service reply')
         n = words[0]&0xffffffff

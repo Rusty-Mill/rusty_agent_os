@@ -81,10 +81,14 @@ fn checksum(block: &[u32]) -> u32 {
 struct Snapshot {
     seq: u32,
     words: [u32; WORDS],
+    #[cfg(all(workspace, not(runtime)))]
+    audit: [u32; 48],
 }
 const EMPTY: Snapshot = Snapshot {
     seq: 0,
     words: [0; WORDS],
+    #[cfg(all(workspace, not(runtime)))]
+    audit: [0; 48],
 };
 #[link_section = ".data"]
 static mut STATE: [Snapshot; AREAS] = [EMPTY; AREAS];
@@ -115,7 +119,8 @@ fn valid_words(area: u8, words: [u32; WORDS]) -> bool {
 
 // A transport error is not evidence of corruption. Abort instead of rolling
 // back to an older state when either copy could not be read.
-fn load(area: u8, index: u8) -> Option<Snapshot> {
+#[cfg_attr(all(workspace, not(runtime)), link_section = ".history", inline(never))]
+fn load(area: u8, index: u8, extended: bool) -> Option<Snapshot> {
     let mut result = EMPTY;
     for part in 0..2 {
         let mut b = [0; 128];
@@ -123,15 +128,23 @@ fn load(area: u8, index: u8) -> Option<Snapshot> {
         let value = Snapshot {
             seq: b[2],
             words: b[3..3 + WORDS].try_into().unwrap(),
+            #[cfg(all(workspace, not(runtime)))]
+            audit: b[76..124].try_into().unwrap(),
         };
         if b[0] != (if part == 0 { DATA } else { COMMIT })
             || b[1] != u32::from(area)
             || value.seq == 0
             || (value.seq - 1) & 1 != u32::from(index)
-            || b[3 + WORDS..127].iter().any(|&v| v != 0)
+            || b[if extended { 124 } else { 3 + WORDS }..127]
+                .iter()
+                .any(|&v| v != 0)
             || b[127] != crc(&b)
             || (part == 1 && value != result)
         {
+            return Some(EMPTY);
+        }
+        #[cfg(all(workspace, not(runtime)))]
+        if !history::valid_audit(&value) {
             return Some(EMPTY);
         }
         result = value;
@@ -188,8 +201,8 @@ fn recover() -> Option<[Snapshot; AREAS]> {
     }
     let mut states = [EMPTY; AREAS];
     for area in 1..=AREAS as u8 {
-        let a = load(area, 0)?;
-        let b = load(area, 1)?;
+        let a = load(area, 0, extended)?;
+        let b = load(area, 1, extended)?;
         let state = if a.seq > b.seq { a } else { b };
         if state.seq == 0 {
             return None;
@@ -205,6 +218,15 @@ fn recover() -> Option<[Snapshot; AREAS]> {
         #[cfg(workspace)]
         if a.seq != 0 && b.seq != 0 && a.seq.abs_diff(b.seq) != 1 {
             return None;
+        }
+        #[cfg(all(workspace, not(runtime)))]
+        if extended && a.seq != 0 && b.seq != 0 {
+            let prior = if a.seq > b.seq { &b } else { &a };
+            for (old, new) in prior.audit.chunks_exact(2).zip(state.audit.chunks_exact(2)) {
+                if old != new && (old[0] != 0 || new[0] != state.seq) {
+                    return None;
+                }
+            }
         }
         states[area as usize - 1] = state;
         // A damaged newer copy could have revoked access. Keep only owner
@@ -243,6 +265,7 @@ pub fn mounted() -> bool {
     unsafe { STATE[0].seq != 0 }
 }
 
+#[cfg_attr(all(workspace, not(runtime)), link_section = ".history", inline(never))]
 fn save(area: u8, state: Snapshot) -> Option<()> {
     let index = ((state.seq - 1) & 1) as u8;
     for part in 0..2 {
@@ -251,6 +274,8 @@ fn save(area: u8, state: Snapshot) -> Option<()> {
         b[1] = area.into();
         b[2] = state.seq;
         b[3..3 + WORDS].copy_from_slice(&state.words);
+        #[cfg(all(workspace, not(runtime)))]
+        b[76..124].copy_from_slice(&state.audit);
         b[127] = crc(&b);
         transfer(pair(area, index) + part, 0x30, &mut b)?;
         #[cfg(all(storage_cut, any(not(files), workspace)))]
@@ -259,7 +284,11 @@ fn save(area: u8, state: Snapshot) -> Option<()> {
             super::halt()
         }
     }
-    (load(area, index)? == state).then_some(())
+    #[cfg(all(workspace, not(runtime)))]
+    let extended = state.audit[0] != 0;
+    #[cfg(not(all(workspace, not(runtime))))]
+    let extended = false;
+    (load(area, index, extended)? == state).then_some(())
 }
 
 #[cfg(not(objects))]
@@ -390,7 +419,12 @@ pub fn object_call(op: u64) -> u64 {
         let Some(seq) = STATE[0].seq.checked_add(1) else {
             return ERROR;
         };
-        let next = Snapshot { seq, words: STAGE };
+        let next = Snapshot {
+            seq,
+            words: STAGE,
+            #[cfg(all(workspace, not(runtime)))]
+            audit: STATE[0].audit,
+        };
         if !valid_words(1, next.words) {
             return 0x300;
         }

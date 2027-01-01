@@ -114,7 +114,7 @@ fn request(dir: &mut Directory, id: u8, cmd: u32) -> u32 {
             }
             return n as u32 * 4;
         }
-    } else if matches!(cmd, 10..=12) {
+    } else if matches!(cmd, 10..=14) {
         let slot = input(11);
         if !(1..=3).contains(&slot) {
             return BAD;
@@ -124,10 +124,15 @@ fn request(dir: &mut Directory, id: u8, cmd: u32) -> u32 {
         let part = match cmd {
             10 => 0,
             11 => 1,
+            13 => 10,
+            14 => 11,
             _ if input(12) < 8 => input(12) + 2,
             _ => return BAD,
         };
         let reply = trap(key | u64::from(part));
+        if cmd == 13 && reply == OK {
+            *dir = load();
+        }
         return if reply >> 32 == 1 { reply as u32 } else { IO };
     } else if cmd == 9 {
         let mut pair = [0; 2];
@@ -270,7 +275,7 @@ fn content(dir: &mut Directory, id: u8, op: u8) -> u32 {
     *dir = next;
     0
 }
-pub fn run() -> u8 {
+fn load() -> Directory {
     let mut dir = Directory {
         rows: [[0; 12]; 6],
         high: 0,
@@ -288,6 +293,10 @@ pub fn run() -> u8 {
         }
         *word = result as u32;
     }
+    dir
+}
+pub fn run() -> u8 {
+    let mut dir = load();
     loop {
         let msg = trap(10 << 60);
         if msg >> 60 != 7 {
