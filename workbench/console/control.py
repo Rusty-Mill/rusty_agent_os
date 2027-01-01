@@ -5,9 +5,10 @@ import os
 from math import ceil
 from pathlib import Path
 import re
+import secrets
 import stat
 import tempfile
-from threading import Lock
+from threading import Event, Lock, Thread
 from time import monotonic
 
 import serve
@@ -117,6 +118,8 @@ class Dashboard:
         check_profiles(self._names, self._external)
         self._lock = Lock()
         self._grants = {}
+        self._dispatch = self._worker = None
+        self._stop = Event()
         self._evidence = dict(state='error', records=0)
         try:
             if any(ledger.directory.iterdir()):
@@ -156,6 +159,10 @@ class Dashboard:
         check_profiles(names, external)
 
     def _edit_external(self, verb, provider, name):
+        if self._dispatch:
+            if self._dispatch['state'] == 'working':
+                raise ValueError('dispatch active')
+            self._dispatch['nonce'] = secrets.token_hex(16)
         rows = self._external.copy()
         profile = dict(name=name, provider=provider)
         if verb == 'external':
@@ -176,7 +183,107 @@ class Dashboard:
                           evidence=self._evidence.copy())
             if self._external:
                 result['external'] = [row.copy() for row in self._external]
+            if self._dispatch:
+                result['dispatch'] = self._dispatch.copy()
             return result
+
+    def enable_dispatch(self, claude, invoke):
+        self._claude, self._invoke = claude, invoke
+        self._dispatch = dict(state='idle', run=None, name=None, workspace=None,
+                              nonce=secrets.token_hex(16))
+
+    def close(self):
+        self._stop.set()
+        if self._worker:
+            self._worker.join()
+
+    def dispatch(self, payload):
+        with self._lock:
+            state = self._dispatch
+            if (not state or self._stop.is_set() or state['state'] in ('working', 'unknown')
+                    or not isinstance(payload, dict) or set(payload) != {'nonce','name','workspace','head','task'}
+                    or not all(isinstance(v, str) for v in payload.values())
+                    or payload['nonce'] != state['nonce']):
+                raise ValueError('not available')
+            state['nonce'] = secrets.token_hex(16)
+            name, wid, head, task = (payload[k] for k in ('name','workspace','head','task'))
+            if (not valid(NAME, name) or dict(name=name, provider='claude') not in self._external
+                    or not valid(serve.ID, wid) or not valid(serve.ID, head)
+                    or not 1 <= len(task) <= 800 or task != task.strip()
+                    or re.search(r'[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff]|[a-fA-F0-9]{64}', task)
+                    or re.search(r'://|\b(?:www\.|https?:|data:|mailto:|file:)', task, re.I)
+                    or self._head(wid) != head):
+                raise ValueError('invalid dispatch')
+            self._check_update(self._names, self._external)
+            rows = self._request(self._owner, f'grant {wid} 120')
+            if len(rows) != 1 or not valid(r'[a-f0-9]{64}', rows[0]):
+                raise RuntimeError('grant unavailable')
+            key = rows[0].encode('ascii') + b'\n'
+            if key == self._owner.lower():
+                raise RuntimeError('grant unavailable')
+            state.update(state='working', run=None, workspace=wid, name=name)
+            self._worker = Thread(target=self._dispatch_job, args=(key,name,wid,head,task))
+            try:
+                self._worker.start()
+            except Exception:
+                self._worker = None
+                state.update(state='unknown')
+                self._release(key, wid)
+                raise
+            return {'ok': True}
+
+    def _release(self, key, wid):
+        # Never revoke a replacement grant when the original expired.
+        scope = self._request(key, 'scope')
+        if (len(scope) != 1 or not valid(rf'scope {wid} {serve.ID} edit-note', scope[0])
+                or self._request(self._owner, f'revoke {wid}') != []):
+            raise RuntimeError('revoke unconfirmed')
+
+    def _dispatch_job(self, key, name, wid, head, task):
+        state, run = 'unknown', None
+        try:
+            if self._request(key, 'scope') != [f'scope {wid} {head} edit-note']:
+                raise RuntimeError('scope changed')
+            with tempfile.TemporaryDirectory(dir=self._path.parent) as directory:
+                session = Path(directory)
+                for filename, data in [('key', key), ('request.json', encode(dict(
+                        root=str(self._root), workspace=wid, head=head)))]:
+                    with os.fdopen(os.open(session / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
+                        f.write(data)
+                binary = self._binary.parent
+                self._invoke(self._claude, binary / 'raos-mcp', binary / 'dispatch-bridge',
+                             session, name, wid, head, task, self._stop)
+                # No provider text determines success. Require the trusted bridge receipt
+                # and a completed, matching daemon preview under the scoped grant.
+                if not (session / 'claimed').exists():
+                    state = 'failed'
+                else:
+                    receipt = (session / 'accepted').read_bytes()
+                    if not re.fullmatch(rb'[0-9a-f]{32}\n', receipt):
+                        raise RuntimeError('missing receipt')
+                    rid = receipt[:-1].decode('ascii')
+                    deadline = monotonic() + 7
+                    while monotonic() < deadline:
+                        result = self._request(key, f'status-run {rid}')
+                        if result in ([f'status {rid} {s}'] for s in ('failed','timed_out','denied','cancelled')):
+                            state = 'failed'
+                            break
+                        if result == [f'status {rid} completed']:
+                            preview = serve.run_preview(self._request(self._owner, f'preview {rid}'), rid)
+                            if (preview['parent'], preview['target'], preview['changes']) == (wid, head, ['M note']):
+                                state, run = 'review', rid
+                            break
+                        if self._stop.wait(.15):
+                            break
+        except Exception:
+            state = 'unknown'
+        finally:
+            with self._lock:
+                try:
+                    self._release(key, wid)
+                except Exception:
+                    state = 'unknown'
+                self._dispatch.update(state=state, run=run, nonce=secrets.token_hex(16))
 
     def _grant(self, name):
         if name in self._grants:
@@ -271,6 +378,9 @@ class Dashboard:
                 case ['external' | 'forget' as verb, provider, name]:
                     self._edit_external(verb, provider, name)
                 case ['grant', name, wid] if name in self._names and valid(serve.ID, wid):
+                    if (self._dispatch and self._dispatch['state'] == 'working'
+                            and self._dispatch['workspace'] == wid):
+                        raise ValueError('dispatch active')
                     self._issue(name, wid)
                 case ['revoke', name, wid] if self._grant(name)[0] == wid:
                     self._revoke(name, wid)

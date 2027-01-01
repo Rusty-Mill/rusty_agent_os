@@ -58,8 +58,8 @@ function setup() {
   }
   const ui = key => nodes.get('dashboard-' + key);
   const calls = [], replies = [], prompts = [], opened = [];
-  const panel = dashboard.createDashboard(id => nodes.get(id), async (path, signal, method) => {
-    calls.push([method, path]);
+  const panel = dashboard.createDashboard(id => nodes.get(id), async (path, signal, method, body) => {
+    calls.push(body ? [method, path, body] : [method, path]);
     const reply = replies.shift();
     return typeof reply === 'function' ? reply() : reply;
   }, item => opened.push(item), () => assert.fail('unexpected lock'), text => prompts.push(text) > 1);
@@ -250,10 +250,16 @@ test('open a binding in another workspace after history loads, then wipe on lock
   }
   const other = {...workspace, id: head};
   const binding = {name: agent.name, workspace: head, run};
-  t.mock.method(globalThis, 'fetch', async path => {
+  let post;
+  globalThis.confirm = () => true;
+  t.after(() => { delete globalThis.confirm; });
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path === '/api/dashboard/dispatch') post = options;
+    else assert.equal(options.body, undefined);
     const value = {
       '/api/workspaces': {workspaces: [workspace, other]},
-      '/api/dashboard': {...snapshot, recent: [binding]},
+      '/api/dashboard': {...ready, recent: [binding]},
+      '/api/dashboard/dispatch': {ok: true},
       '/api/monitor': {enabled: true},
       [`/api/events/${id}/0`]: {next: '0', events: []},
       [`/api/events/${head}/0`]: {next: '1', events: [{seq: '1', workspace: head,
@@ -271,6 +277,12 @@ test('open a binding in another workspace after history loads, then wipe on lock
   $('login').submit({preventDefault() {}});
   await new Promise(resolve => setImmediate(resolve));
   assert.equal($('dashboard-panel').hidden, false);
+  prepare(key => $('dashboard-' + key), 'Edit');
+  await $('dashboard-dispatch').click();
+  assert.equal(post.method, 'POST');
+  assert.equal(post.headers['Content-Type'], 'application/json');
+  assert.ok(post.headers.Authorization);
+  assert.deepEqual(JSON.parse(post.body), {nonce, name: 'Willow', workspace: id, head, task: 'Edit'});
   $('dashboard-open').click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal($('workspaces').value, head);
@@ -291,4 +303,118 @@ test('revoke keeps old run rights disabled while the new snapshot is in flight',
   release(snapshot);
   assert.equal(disabled, true);
   await pending;
+});
+const claude = {name: 'Willow', provider: 'claude'};
+const nonce = 'd'.repeat(32);
+const ready = {...registered, external: [target, claude],
+  dispatch: {nonce, state: 'idle', run: null, workspace: null, name: null}};
+function prepare(ui, text = '  Edit the note.\nReport.  ', name = claude.name) {
+  ui('target').value = name;
+  ui('target').change();
+  ui('task').value = text;
+  ui('prepare').click();
+}
+
+test('unknown daemon outcome prevents a new dispatch even after preparation', async () => {
+  const {panel, ui, replies} = setup();
+  replies.push({...ready, dispatch: {...ready.dispatch, state: 'unknown'}});
+  await panel.refresh(workspace);
+  prepare(ui);
+  assert.equal(ui('dispatch').disabled, true);
+});
+
+test('explicit confirmation sends one pinned task, not the brief or a local grant', async () => {
+  const {panel, ui, calls, replies, prompts} = setup();
+  replies.push(ready, {ok: true}, {...ready, dispatch: {...ready.dispatch, nonce: run, state: 'working'}});
+  await panel.refresh(workspace);
+  prepare(ui);
+  assert.equal(ui('dispatch')?.disabled, false);
+  await ui('dispatch').click(); // decline
+  const task = ui('task').value.trim();
+  for (const detail of [task, id, head, 'Willow', 'Claude', 'paid', 'one edit-note', '5000', 'metadata', 'no promotion']) {
+    assert.ok(prompts[0].includes(detail), detail);
+  }
+  assert.equal(calls.length, 1);
+  const pending = ui('dispatch').click();
+  await ui('dispatch').click();
+  await pending;
+  assert.deepEqual(calls.slice(1), [['POST', '/api/dashboard/dispatch',
+    {nonce, name: 'Willow', workspace: id, head, task}], ['GET', '/api/dashboard']]);
+  assert.equal(ui('brief').value, '');
+  assert.match(ui('dispatch-status').textContent, /working/i);
+  prepare(ui);
+  assert.equal(ui('dispatch').disabled, true);
+});
+
+test('only a current, URL-free Claude draft with a live nonce can reach confirmation', async () => {
+  const {panel, ui, replies, prompts} = setup();
+  replies.push({...ready, dispatch: undefined}, ready, {...ready, dispatch: {...ready.dispatch, nonce: run}}, ready);
+  await panel.refresh(workspace);
+  prepare(ui);
+  assert.equal(ui('dispatch').hidden, true);
+  await ui('dispatch').click();
+  await panel.refresh(workspace);
+  await ui('dispatch').click();
+  prepare(ui, 'edit', target.name);
+  await ui('dispatch').click();
+  for (const text of ['see HTTPS://example.org', 'www.example.com', 'file:///tmp', 'a\x85b', id + head, 'x\t', 'x'.repeat(801)]) {
+    prepare(ui, text);
+    assert.equal(ui('dispatch').disabled, true, text);
+    await ui('dispatch').click();
+  }
+  prepare(ui);
+  ui('task').value = 'different';
+  await ui('dispatch').click();
+  prepare(ui);
+  await panel.refresh(workspace);
+  assert.equal(ui('brief').value, '');
+  await ui('dispatch').click();
+  prepare(ui);
+  await panel.refresh({...workspace, head: run});
+  await ui('dispatch').click();
+  assert.deepEqual(prompts, []);
+});
+
+test('dispatch review opens only its own binding, even without recent history, and wipes on lock', async () => {
+  const {panel, ui, replies, opened} = setup();
+  const binding = {name: claude.name, workspace: head, run};
+  const result = state => ({...ready, dispatch: {nonce, state, ...binding}});
+  replies.push(result('review'), result('failed'), result('unknown'), result('review'));
+  await panel.refresh(workspace);
+  assert.match(ui('dispatch-status').textContent, /review/i);
+  assert.equal(ui('dispatch-review').hidden, false);
+  ui('dispatch-review').click();
+  for (const state of ['failed', 'unknown']) {
+    await panel.refresh(workspace);
+    assert.match(ui('dispatch-status').textContent, new RegExp(`${state}.*timeline`, 'i'));
+    assert.equal(ui('dispatch-review').hidden, true);
+    ui('dispatch-review').click();
+  }
+  await panel.refresh(workspace);
+  panel.lock();
+  assert.equal(ui('dispatch-status').textContent, '');
+  assert.equal(ui('dispatch-review').hidden, true);
+  ui('dispatch-review').click();
+  assert.deepEqual(opened, [binding]);
+});
+
+test('lost dispatch response never reuses a submitted nonce, even on stale refresh', async () => {
+  const {panel, ui, calls, prompts, replies} = setup();
+  replies.push(ready, () => { throw new Error('timeout'); }, ready, {...ready, dispatch: {...ready.dispatch, nonce: run}});
+  await panel.refresh(workspace);
+  prepare(ui);
+  await ui('dispatch').click();
+  await ui('dispatch').click();
+  assert.equal(ui('brief').value, '');
+  assert.match(ui('status').textContent, /unknown.*timeline/i);
+  assert.doesNotMatch(ui('status').textContent, /retry|grant/i);
+  await panel.refresh(workspace);
+  await ui('refresh').click();
+  prepare(ui);
+  await ui('dispatch').click();
+  assert.equal(prompts.length, 2);
+  await panel.refresh(workspace);
+  prepare(ui);
+  assert.equal(ui('dispatch').disabled, false);
+  assert.equal(calls.filter(([verb]) => verb === 'POST').length, 1);
 });

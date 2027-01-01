@@ -60,7 +60,7 @@
       </div>
       <details id="dashboard-external">
         <summary>External agent · Prepare a task brief</summary>
-        <p>Local draft only. Use a separately authorized MCP agent. Never include secrets or private files.</p>
+        <p>Preparing a brief sends nothing. Manual handoff requires separate MCP access. Never include secrets or private files.</p>
         <form id="dashboard-external-form" class="dashboard-row" autocomplete="off">
           <label>External profile name
             <input id="dashboard-external-name" placeholder="Name, e.g. Maple" required spellcheck="false"
@@ -86,10 +86,13 @@
         </div>
         <textarea id="dashboard-task" aria-label="Task for external agent" rows="3" maxlength="800" autocomplete="off" spellcheck="false" placeholder="Describe one task for the selected workspace"></textarea>
         <button id="dashboard-prepare" type="button">Prepare brief</button>
+        <button id="dashboard-dispatch" type="button" hidden disabled>Send to Claude…</button>
         <p id="dashboard-hint" role="status"></p>
         <textarea id="dashboard-brief" hidden readonly rows="7" aria-label="Task brief for manual handoff" autocomplete="off"></textarea>
       </details>
       <div class="dashboard-row dashboard-footer">
+        <span id="dashboard-dispatch-status" role="status" hidden></span>
+        <button type="button" id="dashboard-dispatch-review" hidden>Review Claude run</button>
         <p id="dashboard-status" role="status"></p>
         <button id="dashboard-refresh" type="button">Refresh dashboard</button>
       </div>

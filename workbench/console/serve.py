@@ -256,6 +256,25 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def dispatch_body(self):
+        sizes = self.headers.get_all('Content-Length', [])
+        if (len(sizes) != 1 or not re.fullmatch('[1-9][0-9]{0,3}', sizes[0])
+                or int(sizes[0]) > 4096 or 'Transfer-Encoding' in self.headers
+                or 'Content-Encoding' in self.headers
+                or self.headers.get_all('Content-Type', []) != ['application/json']):
+            raise ValueError()
+        def unique(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError()
+            return dict(pairs)
+        raw = self.rfile.read(int(sizes[0]))
+        if len(raw) != int(sizes[0]):
+            raise ValueError()
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+        if not isinstance(value, dict):
+            raise ValueError()
+        return value
+
     def do_POST(self):
         if self.headers.get_all('Host', []) != [self.server.host]:
             self.json_reply(403, {'error': 'forbidden'})
@@ -265,20 +284,28 @@ class Handler(BaseHTTPRequestHandler):
         watch = re.fullmatch(rf'/api/monitor/({ID})/({ID})/(?:attach|({ID})/'
                              r'(poll|grant|revoke|detach|status|history))', self.path)
         dashboard = DASHBOARD.fullmatch(self.path)
-        if not (route or review or watch or dashboard):
+        dispatch = self.path == '/api/dashboard/dispatch'
+        if not (route or review or watch or dashboard or dispatch):
             self.send_error(405)
             return
         if not self.authorized(require_origin=True):
             return
-        if self.headers.get_all('Content-Length', []) not in ([], ['0']) or 'Transfer-Encoding' in self.headers:
+        if dispatch:
+            try:
+                payload = self.dispatch_body()
+            except (ValueError, OSError, RecursionError):
+                self.json_reply(400, {'error': 'invalid_request'})
+                return
+        elif self.headers.get_all('Content-Length', []) not in ([], ['0']) or 'Transfer-Encoding' in self.headers:
             self.json_reply(400, {'error': 'invalid_request'})
             return
         try:
-            if dashboard:
+            if dashboard or dispatch:
                 if self.server.dashboard is None:
                     raise Unavailable()
                 try:
-                    value = self.server.dashboard.action(dashboard[1].split('/'))
+                    value = (self.server.dashboard.dispatch(payload) if dispatch else
+                             self.server.dashboard.action(dashboard[1].split('/')))
                 except ValueError:
                     raise Denied(409, 'denied') from None
                 except Exception:

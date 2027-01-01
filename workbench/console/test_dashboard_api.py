@@ -26,10 +26,12 @@ class DashboardAPI(unittest.TestCase):
         self.addCleanup(worker.join, 5)
         self.addCleanup(self.server.shutdown)
 
-    def send(self, suffix='', auth=True, origin=True, body=None):
+    def send(self, suffix='', auth=True, origin=True, body=None, mime=None):
         conn = http.client.HTTPConnection(self.server.host, timeout=3)
         try:
             headers = {}
+            if mime:
+                headers['Content-Type'] = mime
             if auth:
                 headers['Authorization'] = 'Bearer ' + self.code
             if origin:
@@ -39,6 +41,18 @@ class DashboardAPI(unittest.TestCase):
             return response.status, response.read()
         finally:
             conn.close()
+
+    def test_dispatch_only_accepts_authenticated_bounded_json(self):
+        send = lambda body, **kw: self.send('/dispatch', body=body, mime='application/json', **kw)[0]
+        self.assertEqual(send(b'{}', auth=False), 401)
+        self.assertEqual(send(b'{}', origin=False), 403)
+        self.assertEqual(self.send('/dispatch', body=b'{}')[0], 400)
+        for raw in (b'{}'*3000, b'{', b'[]', b'{"task":"a","task":"b"}', b'\xff'):
+            self.assertEqual(send(raw), 400)
+        self.dashboard.dispatch.assert_not_called()
+        self.dashboard.dispatch.return_value = {'ok': True}
+        self.assertEqual(send(b'{"task":"sample"}'), 200)
+        self.dashboard.dispatch.assert_called_once_with({'task': 'sample'})
 
     def test_private_and_optional(self):
         self.assertEqual(self.send(auth=False)[0], 401)

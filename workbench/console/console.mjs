@@ -5,7 +5,8 @@ import {createMonitor} from './monitor.mjs';
 const $ = id => document.getElementById(id);
 const monitor = createMonitor($, (path, method) => withDeadline(new AbortController(), 12000,
   signal => get(path, session, signal, method, path.endsWith('/detach'))));
-const dashboard = createDashboard($, (path, signal, method) => get(path, session, signal, method),
+const dashboard = createDashboard($, (path, signal, method, body) =>
+  get(path, session, signal, method, false, body),
   openBinding, () => lock('Browser authentication denied.', true));
 let pendingRun;
 const views = [...document.querySelectorAll('[data-view]')];
@@ -218,9 +219,16 @@ function render() {
   });
 }
 
-async function get(path, token, signal, method = 'GET', keepalive = false) {
+async function get(path, token, signal, method = 'GET', keepalive = false, payload) {
+  const headers = {Authorization: 'Bearer ' + token};
+  let body;
+  if (payload !== undefined) {
+    if (method !== 'POST' || path !== '/api/dashboard/dispatch') throw new Error('invalid_request');
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(payload);
+  }
   const response = await fetch(path, {
-    headers: {Authorization: 'Bearer ' + token}, cache: 'no-store', credentials: 'omit',
+    headers, body, cache: 'no-store', credentials: 'omit',
     mode: 'same-origin', redirect: 'error', signal, method, keepalive,
     // Keep same-origin POST Origin non-null despite the document's no-referrer default.
     referrerPolicy: method === 'POST' ? 'same-origin' : 'no-referrer',
