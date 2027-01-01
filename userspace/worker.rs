@@ -66,6 +66,12 @@ extern "C" fn supervisor(profile: u64, _role: u64) -> ! {
     }
     #[cfg(loader)]
     if profile == u64::from_le_bytes(*b"Launch\x01\0") {
+        // Only a fully admitted runtime may start the directory protocol.
+        #[cfg(runtime)]
+        if !ipc::installed() {
+            send(b"K0 ERROR invalid-installation\n");
+            status(b"Recovery");
+        }
         ipc::peer();
     }
     let mode: &[u8] = if profile == 0 || profile == u64::from_le_bytes(*b"Worker\x01\0") {
@@ -78,6 +84,10 @@ extern "C" fn supervisor(profile: u64, _role: u64) -> ! {
     if mode == b"Worker" {
         ipc::peer();
     }
+    status(mode)
+}
+
+fn status(mode: &[u8]) -> ! {
     send(b"K0 READY ");
     send(mode);
     send(b"\n");

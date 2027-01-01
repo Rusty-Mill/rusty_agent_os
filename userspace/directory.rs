@@ -17,6 +17,11 @@ pub fn service(_: u64) -> ! {
     panic!()
 }
 
+#[cfg(runtime)]
+pub fn installed() -> bool {
+    ipc(0xe10) == 0x332
+}
+
 pub fn peer() -> ! {
     match ipc(0xe10) {
         0x330 => live(b"LIV1 "),
