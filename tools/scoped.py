@@ -1,6 +1,7 @@
 """Owner starts one scoped session. Delegate only its stdin/stdout, never UART."""
 import argparse
 import json
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,11 @@ import time
 from file_guest import exchange, path
 
 
-def session(bundle, stream, emit):
+def expired(signum, frame):
+    raise SystemExit('session expired')
+
+
+def session(bundle, stream, emit, seconds):
     with tempfile.TemporaryDirectory() as directory:
         manifest=Path(directory)/'scope.directory'
         manifest.write_bytes(b'LIV1'+bytes([41,8,0,0])+b'SUM1'+b''.join(
@@ -25,6 +30,7 @@ def session(bundle, stream, emit):
             cmd+=['-fw_cfg',f'name=opt/raos/app{i},file={path(bundle/(role+".elf"))}']
         with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0) as proc:
             try:
+                signal.alarm(seconds)
                 banner=b'raos: rust64 memory ok\nLIV1 '+bytes([41,83,96,97])
                 if exchange(proc,len(banner))!=banner:
                     raise SystemExit('directory refused')
@@ -71,10 +77,20 @@ def session(bundle, stream, emit):
                     else:
                         raise SystemExit('unexpected tool result')
             finally:
-                proc.kill()
+                try:
+                    signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGALRM})
+                    signal.alarm(0)
+                finally:
+                    proc.kill()
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('bundle',type=Path)
-    session(parser.parse_args().bundle,sys.stdin.buffer,lambda row:print(json.dumps(row),flush=True))
+    parser.add_argument('--seconds',type=int,default=60)
+    args=parser.parse_args()
+    if not 1<=args.seconds<=300:
+        parser.error('expected 1 to 300 seconds')
+    signal.signal(signal.SIGALRM,expired)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGALRM})
+    session(args.bundle,sys.stdin.buffer,lambda row:print(json.dumps(row),flush=True),args.seconds)
