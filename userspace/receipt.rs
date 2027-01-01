@@ -29,6 +29,10 @@ pub(super) fn run(command: u16) -> u8 {
         if !grant {
             return 241;
         }
+        // Qualification only: FILE creation committed, no receipt published.
+        if cfg!(receipt_early) {
+            panic!()
+        }
         let next = record(n);
         if !client.save(&next) {
             return 246;
