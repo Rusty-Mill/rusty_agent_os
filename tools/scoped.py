@@ -77,8 +77,11 @@ def session(bundle, stream, emit, seconds):
                     else:
                         raise SystemExit('unexpected tool result')
             finally:
-                signal.alarm(0)
-                proc.kill()
+                try:
+                    signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGALRM})
+                    signal.alarm(0)
+                finally:
+                    proc.kill()
 
 
 if __name__=='__main__':
@@ -89,4 +92,5 @@ if __name__=='__main__':
     if not 1<=args.seconds<=300:
         parser.error('expected 1 to 300 seconds')
     signal.signal(signal.SIGALRM,expired)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGALRM})
     session(args.bundle,sys.stdin.buffer,lambda row:print(json.dumps(row),flush=True),args.seconds)

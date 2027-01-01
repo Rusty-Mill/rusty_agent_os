@@ -3,6 +3,8 @@
 set -eu
 umask 077
 out=${1:?usage: sh tests/native-m3.sh NEW_OUTPUT_DIRECTORY}
+unset CDPATH
+case $out in /*) ;; *) out=./$out ;; esac
 mkdir -- "$out"
 out=$(cd "$out" && pwd -P)
 mkdir "$out/logs"
