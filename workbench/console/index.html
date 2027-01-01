@@ -50,6 +50,14 @@
             <select id="dashboard-recent" aria-label="Recent run across workspaces"></select>
             <button type="button" id="dashboard-open">Open run ↓</button>
           </div>
+          <div id="dashboard-claude-history" hidden>
+            <h2>Claude run history</h2>
+            <div class="dashboard-row">
+              <select id="dashboard-claude-recent" aria-label="Last 20 Claude runs"></select>
+              <button type="button" id="dashboard-claude-open">Open monitor ↓</button>
+            </div>
+            <p>Opening a saved run does not resend the task.</p>
+          </div>
           <h2>Local evidence</h2>
           <div class="dashboard-row">
             <strong id="dashboard-evidence"></strong>

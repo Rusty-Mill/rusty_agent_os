@@ -31,7 +31,11 @@ On a dedicated trusted Linux account, use the full package, a trusted installed 
 
 The model can request scope, one edit-note start at the approved revision (5 seconds), and its status through Rusty MCP. The trusted local bridge consumes the start opportunity before calling the daemon. The temporary grant lasts at most 120 seconds; the controller attempts earlier revocation. This is not a sandbox for third-party local binaries. Workspace file contents and credentials are not part of the task brief. The dashboard does not persist task text; provider-side retention is separate.
 
-Locking the display is not cancellation. After lost responses, interrupted shutdown, or an unknown outcome, check daemon history before doing anything else. No automatic replay. Restart clears dispatch status and grants; run events remain in the workspace timeline.
+After the bridge receives a run ID and the daemon confirms it under the live grant, **Monitor Claude run** opens that run even if Claude has not exited. Use **Attach read-only** for redacted events. A short edit may finish before the first poll. Worker completion does not imply that review or promotion has occurred.
+
+**Claude run history** retains the last 20 observed references in the private dashboard directory. Each reference stores only the profile name at dispatch, workspace ID and run ID. Removing a profile does not erase history. Restart without `--claude` to inspect a saved run without enabling dispatch. Opening a reference loads daemon events; it does not restore a grant, resume Claude or repeat a task.
+
+Locking the display is not cancellation. After lost responses, interrupted shutdown, or an unknown outcome, check the workspace timeline before doing anything else. A crash before the reference is saved can leave a run visible only there. No automatic replay. Restart clears active dispatch status and grants.
 
 ## Private offline build
 

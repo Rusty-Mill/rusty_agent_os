@@ -109,12 +109,18 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
 
   function reviewBinding() {
     const item = snapshot?.dispatch;
-    if (item?.state !== 'review' || !validName(item.name) || !validId(item.workspace) || !validId(item.run)) return null;
+    if (!['working', 'review'].includes(item?.state) || !validName(item.name) || !validId(item.workspace) || !validId(item.run)) return null;
     return {name: item.name, workspace: item.workspace, run: item.run};
   }
   review.addEventListener('click', () => {
     const binding = reviewBinding();
     if (!writing && binding) openRun(binding);
+  });
+
+  const history = ui('claude-recent');
+  ui('claude-open').addEventListener('click', () => {
+    const row = snapshot?.claude_runs?.find(r => r.run === history.value);
+    if (!writing && row && validId(row.workspace) && validId(row.run)) openRun(row);
   });
 
   function render() {
@@ -125,7 +131,11 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     review.hidden = !reviewBinding();
     review.disabled = busy;
     const state = snapshot?.dispatch?.state;
+    review.textContent = state === 'working' ? 'Monitor Claude run' : 'Review Claude run';
+    ui('claude-open').disabled = busy || !history.value;
     progress.textContent = !state || state === 'idle' ? ''
+      : state === 'working' && !review.hidden && snapshot.dispatch.phase
+        ? `Claude · ${snapshot.dispatch.name} · worker ${snapshot.dispatch.phase} · awaiting provider exit`
       : state === 'working' ? 'Claude is working…'
       : !review.hidden ? 'Claude run ready for manual review.'
       : state === 'failed' ? 'Claude dispatch failed. Check the timeline.'
@@ -180,6 +190,8 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     options(target, []);
     options(profile, []);
     options(recent, []);
+    options(history, []);
+    ui('claude-history').hidden = true;
     for (const key of ['status', 'summary', 'guide', 'access', 'history', 'evidence']) ui(key).textContent = '';
   }
 
@@ -208,6 +220,9 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
       }
       if (brief.value && preparedNonce !== value.dispatch?.nonce) clearBrief();
       snapshot = {...value, external};
+      const runs = value.claude_runs ?? [];
+      options(history, runs.map(r => [r.run, `${r.name} · ${r.run.slice(0, 10)} · ${r.workspace.slice(0, 8)}`]));
+      ui('claude-history').hidden = !runs.length;
       if (recipient && !external.some(a => a.name === recipient.name && a.provider === recipient.provider)) {
         recipient = null;
         clearBrief();
