@@ -1,9 +1,22 @@
 #![no_std]
 #![no_main]
 
+#[cfg(loader)]
+mod elf;
+#[cfg(m1)]
+mod ipc;
 mod memory;
 #[cfg(worker)]
 mod profile;
+#[cfg(registry)]
+#[cfg_attr(directory, path = "directory.rs")]
+mod registry;
+#[cfg(m1)]
+mod scheduler;
+#[cfg(m1)]
+mod space;
+#[cfg(storage)]
+mod storage;
 
 #[cfg(worker)]
 extern "C" {
@@ -70,6 +83,8 @@ unsafe extern "C" fn kernel_main(entries: *const memory::Entry, count: usize) ->
         }
         word.write_volatile(0);
     }
+    #[cfg(m1)]
+    scheduler::init(map);
     serial(b"raos: rust64 memory ok\n");
     #[cfg(panic_fixture)]
     panic!("boot fixture");
@@ -77,8 +92,17 @@ unsafe extern "C" fn kernel_main(entries: *const memory::Entry, count: usize) ->
     {
         // Enable and clear UART FIFOs before the first request.
         write(2, 7);
+        let profile = profile::argument();
+        #[cfg(loader)]
+        if profile == u64::from_le_bytes(*b"Launch\x01\0") {
+            // SAFETY: sole boot-time read, before the first task is launched.
+            #[cfg(not(registry))]
+            scheduler::authorize(unsafe { profile::app() });
+            #[cfg(registry)]
+            unsafe { registry::init() };
+        }
         // SAFETY: the worker loader mapped the task and reserved its stacks.
-        unsafe { launch_task(profile::argument()) }
+        unsafe { launch_task(profile) }
     }
     #[cfg(not(any(worker, panic_fixture)))]
     halt()

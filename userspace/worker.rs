@@ -1,13 +1,16 @@
 #![no_std]
 #![no_main]
 
+#[cfg(m1)]
+#[cfg_attr(directory, path = "directory.rs")]
+mod ipc;
 use core::arch::asm;
 use core::panic::PanicInfo;
 
 // INT 80h: 0..255 send one byte; 256 receives one byte. No pointers.
 fn serial(mut value: u64) -> u8 {
     // SAFETY: the task gate preserves every register except RAX and uses
-    // a dedicated kernel stack. No other tasks or UART clients exist.
+    // a dedicated kernel stack. Only the peer has UART access.
     unsafe { asm!("int 0x80", inout("rax") value) }
     value as u8
 }
@@ -56,13 +59,25 @@ fn request() -> [u8; 26] {
 
 #[no_mangle]
 #[link_section = ".start"]
-extern "C" fn supervisor(profile: u64) -> ! {
+extern "C" fn supervisor(profile: u64, _role: u64) -> ! {
+    #[cfg(m1)]
+    if _role == 1 {
+        ipc::service(profile);
+    }
+    #[cfg(loader)]
+    if profile == u64::from_le_bytes(*b"Launch\x01\0") {
+        ipc::peer();
+    }
     let mode: &[u8] = if profile == 0 || profile == u64::from_le_bytes(*b"Worker\x01\0") {
         b"Worker"
     } else {
         send(b"K0 ERROR invalid-profile\n");
         b"Recovery"
     };
+    #[cfg(m1)]
+    if mode == b"Worker" {
+        ipc::peer();
+    }
     send(b"K0 READY ");
     send(mode);
     send(b"\n");
