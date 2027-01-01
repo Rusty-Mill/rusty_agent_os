@@ -90,6 +90,6 @@ No application can select a catalog or executable sector through the file API.
 A checksum mismatch can use the other copy; fallback does not repair the
 source disk. Conflicting valid catalogs, malformed policy, an unparseable
 ELF, two unusable copies, transport failure or a failed mount prevent launch.
-An invalid boot profile still enters status-only Recovery. CRC detects
+An invalid boot profile or failed installed Launch enters [status-only Recovery](m2.md#m24--offline-recovery). CRC detects
 accidental damage, not intentional replacement. This is an emulator test,
 not a physical disk or power-loss guarantee.

@@ -29,7 +29,7 @@ def boot(name,steps=(),valid=True,extra=()):
     cmd+=['-d','int','-D',str(trace),'-fw_cfg','name=opt/raos/profile,string=Launch',*extra]
     with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0) as proc:
         try:
-            expect(proc,b'raos: rust64 memory ok\n'+(b'RUN1 '+bytes([41,83,96,97]) if valid else b'DIR1 '+bytes(4)))
+            expect(proc,b'raos: rust64 memory ok\n'+(b'RUN1 '+bytes([41,83,96,97]) if valid else b'K0 ERROR invalid-installation\nK0 READY Recovery\n'))
             for send,reply in steps:
                 if send is None:
                     import time
@@ -108,7 +108,8 @@ for title,positions in [('bad-catalog',[22*512,23*512]),
                         ('bad-journal',[56*512,152*512]),
                         ('bad-unlaunched-app',[104*512,200*512])]:
     raw=damage(positions)
-    log=boot(title,[(bytes(4),b'DENIED\n')],False)
+    log=boot(title,[(bytes(4)+b'\nK0 STATUS 0123456789abcdef\n',
+                     b'K0 STATUS 0123456789abcdef Recovery executions=0\n')],False)
     if raw!=disk.read_bytes() or any(traps(log,i) for i in range(4)):
         raise SystemExit('refused installation executed a job or wrote disk')
 
