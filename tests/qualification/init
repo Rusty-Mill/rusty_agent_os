@@ -17,6 +17,11 @@ chmod -R a+rX /opt
 chmod 755 /usr/lib64 /usr/bin /usr /opt/bin/qemu-real /usr/bin/cpio /usr/bin/setpriv
 chmod 644 /usr/lib64/*.so* /usr/lib64/*.o
 chmod 755 /usr/lib64/ld-linux-x86-64.so.2
+if [ -d /opt/browser ]; then
+    chmod 755 /usr/bin/git /usr/bin/git-upload-pack
+    chmod 1777 /dev/shm
+    mount -t tmpfs -o size=128m,nosuid,nodev,mode=1777 tmpfs /dev/shm
+fi
 ip link set lo up
 export RUSTUP_HOME=/opt/rustup
 export PATH=/opt/bin:$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin:/usr/bin:/bin

@@ -6,17 +6,31 @@ import time
 from pathlib import Path
 
 D = Path.cwd()
+if os.getuid() == 0 or os.geteuid() == 0:
+    sys.exit("Run as an unprivileged owner")
 A = Path(os.environ["ASSETS"])
 extra = D / "extra"
 extra.mkdir()
 files = ["init", "opt/qualify.py", "opt/proof.py", "opt/bin/qemu-system-x86_64"]
+images = [A / "base.cpio", D / "machine.gz"]
+kvm = sys.argv[1:] == ["--self-host", "--kvm"]
+if kvm or sys.argv[1:] == ["--self-host"]:
+    images.append(D / "browser.gz")
+    files.extend(["opt/source.tar", "opt/source.tree"])
+elif sys.argv[1:]:
+    sys.exit("unexpected guest type")
 for file in files:
     dst = extra / file
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).resolve().with_name(dst.name), dst)
+    source = Path(__file__).resolve().with_name(dst.name)
+    if file in ("opt/source.tar", "opt/source.tree"):
+        source = D / dst.name
+    elif file == "opt/qualify.py" and len(images) == 3:
+        source = source.parent.parent / "self_host/guest.py"
+    shutil.copyfile(source, dst)
     dst.chmod(0o755)
 with os.fdopen(os.memfd_create("linux-qualification"), "w+b") as out:
-    for path in [A / "base.cpio", D / "machine.gz"]:
+    for path in images:
         with path.open("rb") as stream:
             shutil.copyfileobj(stream, out)
         out.write(b"\x00" * (-out.tell() % 4))
@@ -33,9 +47,9 @@ with os.fdopen(os.memfd_create("linux-qualification"), "w+b") as out:
     cmd = [
         "qemu-system-x86_64",
         "-accel",
-        "tcg",
+        "kvm" if kvm else "tcg",
         "-cpu",
-        "max",
+        "host" if kvm else "max",
         "-m",
         "5632",
         "-smp",
@@ -60,6 +74,7 @@ with os.fdopen(os.memfd_create("linux-qualification"), "w+b") as out:
         "-append",
         "console=ttyS0 quiet panic=1 rdinit=/init",
     ]
+    print("Outer accelerator:", cmd[2], flush=True)
     t = time.monotonic()
     r = sp.run(cmd, pass_fds=(fd,), stdin=sp.DEVNULL, timeout=3600, check=False)
     print("Transport exit", r.returncode, "elapsed", round(time.monotonic() - t, 1))

@@ -8,6 +8,44 @@ from gate import MAIN, OLD, change, check_record, confirmation, crate
 
 
 class SelfHost(unittest.TestCase):
+    def test_compiler_failure_reports_only_known_markers(self):
+        from gate import build_summary
+
+        diagnostics = (
+            "Compiling raosd\nerror: could not compile `raosd`\n"
+            "private (signal: 24, SIGXCPU: cpu time limit exceeded)\n"
+            "QEMU exit 0 elapsed seconds 445.5\n"
+        )
+        info = build_summary(
+            {"diff": "x", "observed": False, "diagnostics": diagnostics}, "x"
+        )
+        self.assertEqual(info["signals"], [24])
+        self.assertEqual(info["vm_seconds"], [445.5])
+        self.assertIn("SIGXCPU", info["markers"])
+        self.assertNotIn("private", str(info))
+
+    def test_build_diagnostics_separate_failure_modes_without_echoing_output(self):
+        from gate import build_summary
+
+        review = {
+            "diff": "edit",
+            "observed": False,
+            "diagnostics": "secret\ntest private ... FAILED\nguest process status 1\nQEMU exit 0 elapsed seconds 45.5\n",
+        }
+        info = build_summary(review, "edit")
+        self.assertTrue(info["diff"])
+        self.assertFalse(info["observed"])
+        self.assertEqual(info["vm"], [0])
+        self.assertEqual(info["guest"], [1])
+        self.assertEqual(info["failed_rows"], [1])
+        self.assertNotIn("secret", str(info))
+        self.assertNotIn("private", str(info))
+        review.update(observed=True, diagnostics="[build runner failed]")
+        info = build_summary(review, "other")
+        self.assertFalse(info["diff"])
+        self.assertTrue(info["runner_failed"])
+        self.assertEqual(info["vm"], [])
+
     def test_real_crate_and_exact_edit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "crate"
