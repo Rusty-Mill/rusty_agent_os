@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
-image=${1:?usage: sh tools/build-kernel.sh OUTPUT.iso [worker|m1|m1-pressure|m1-loader|m1-registry|m1-pair-pressure|m1-directory|m1-directory-pressure|m1-store|m1-store-cut|m1-objects|m1-objects-cut|m1-files|m1-files-cut|m1-workspace|m1-workspace-cut|m1-runtime|m1-agents|normal|panic]}
+image=${1:?usage: sh tools/build-kernel.sh OUTPUT.iso [worker|m1|m1-pressure|m1-loader|m1-registry|m1-pair-pressure|m1-directory|m1-directory-pressure|m1-store|m1-store-cut|m1-objects|m1-objects-cut|m1-files|m1-files-cut|m1-workspace|m1-workspace-cut|m1-runtime|m1-agents|normal|panic] [reserved|copied|committed]}
+profile_name=${2-worker}
+image_cut=${3-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/cd"
@@ -78,6 +80,14 @@ case ${2-worker} in
         as --64 kernel/entry.S -o "$work/entry.o"
         if [ "$2" = panic ]; then set -- --cfg panic_fixture; else set --; fi ;;
     *) echo 'unknown kernel variant' >&2; exit 2 ;;
+esac
+# Optional explicit qualification builds; no runtime cut selector.
+case $image_cut in
+    '') ;;
+    reserved|copied|committed)
+        test "$profile_name" = m1-workspace || exit 2
+        set -- "$@" --cfg "restore_cut=\"$image_cut\"" ;;
+    *) exit 2 ;;
 esac
 rustc --edition=2021 --target x86_64-unknown-none -C opt-level=s \
     -C relocation-model=static -C panic=abort -C link-arg="$work/entry.o" \

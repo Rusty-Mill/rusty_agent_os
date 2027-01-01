@@ -1,9 +1,10 @@
 #!/bin/sh
 set -eu
-out=${1:?usage: sh tools/build-app.sh OUTPUT.elf [primary|companion|mail|client|server|provider|consumer|logger|settings|agent|objects|probe|files|fileprobe|workspace|journal|journal2|dispatch|sum|primes|dispatch-cut|sum-fault|sum-bad]}
+out=${1:?usage: sh tools/build-app.sh OUTPUT.elf [primary|companion|mail|client|server|provider|consumer|logger|settings|agent|objects|probe|files|fileprobe|restoreprobe|workspace|journal|journal2|dispatch|sum|primes|dispatch-cut|sum-fault|sum-bad]}
 src=userspace/app.rs
 case ${2-primary} in
     primary) set -- ;;
+    restoreprobe) src=userspace/restoreprobe.rs; set -- ;;
     companion) set -- --cfg companion ;;
     sum-bad) src=userspace/agents.rs; set -- --cfg sum --cfg worker_bad -C opt-level=z -C lto=fat -C codegen-units=1 ;;
     sum-fault) src=userspace/agents.rs; set -- --cfg sum --cfg worker_fault -C opt-level=z -C lto=fat -C codegen-units=1 ;;

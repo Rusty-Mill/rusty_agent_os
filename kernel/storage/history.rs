@@ -173,6 +173,16 @@ pub(super) fn valid_audit(state: &super::Snapshot) -> bool {
     true
 }
 
+#[cfg(any(
+    restore_cut = "reserved",
+    restore_cut = "copied",
+    restore_cut = "committed"
+))]
+fn interrupt(marker: &[u8]) {
+    crate::serial(marker);
+    crate::halt()
+}
+
 // Allocate against the OLD live mask, never just the surviving peer rows.
 // Only the final directory pair can make any new row or audit entry visible.
 #[link_section = ".history"]
@@ -228,6 +238,8 @@ fn restore(header: &Sector, base: u8, count: u8) -> Option<u32> {
             unsafe { super::FAILED = true };
             return None;
         };
+        #[cfg(restore_cut = "reserved")]
+        interrupt(b"CUT reserved\n");
         words[72] = generation;
         let offset = (indices[i + 1] - 1) * 12;
         let row = &mut words[offset..offset + 12];
@@ -252,10 +264,14 @@ fn restore(header: &Sector, base: u8, count: u8) -> Option<u32> {
             row[5] |= block << (4 * j);
         }
     }
+    #[cfg(restore_cut = "copied")]
+    interrupt(b"CUT copied\n");
     if super::verify_files(words) != Some(true) || super::save(1, state).is_none() {
         unsafe { super::FAILED = true };
         return None;
     }
+    #[cfg(restore_cut = "committed")]
+    interrupt(b"CUT committed\n");
     // SAFETY: the provider trap is serialized with all other store calls.
     unsafe {
         STATE[0] = state;
