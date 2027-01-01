@@ -55,7 +55,7 @@ def main():
     send=sub.add_parser('submit')
     send.add_argument('agent',choices=NAMES)
     send.add_argument('value',type=int,choices=range(1,64))
-    for op in ('show','cancel','retry'):
+    for op in ('show','replay','cancel','retry'):
         sub.add_parser(op).add_argument('task',type=int,choices=range(1,9))
     a=p.parse_args()
     cmd=command(a.iso,a.disk)+['-fw_cfg','name=opt/raos/profile,string=Launch']
@@ -89,6 +89,21 @@ def main():
                         raise SystemExit('dispatcher stopped; inspect task before retry')
                     time.sleep(0.01)
                 raise SystemExit('dispatcher timeout')
+            if a.action=='replay':
+                # No worker launch, registration probe, retry or queue mutation.
+                start(41,0)
+                receipt=ask(256+48+a.task-1)
+                if receipt in ERRORS:
+                    raise SystemExit(ERRORS[receipt])
+                if receipt!=a.task:
+                    raise SystemExit('bad replay receipt')
+                try:
+                    record=describe(a.task,ask)
+                except IndexError:
+                    raise SystemExit('malformed replay record')
+                if record['state']!='done':
+                    raise SystemExit('inconsistent replay record')
+                return dict(mode='recorded',execution=record)
             for job in (41,96,97):
                 start(job,0)
             if a.action=='agents':
