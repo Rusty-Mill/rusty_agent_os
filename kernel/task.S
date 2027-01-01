@@ -133,10 +133,12 @@ fail:
 
 .ifdef m1
     .include "kernel/ipc.S"
+    .ifndef history
     .section .alpha,"a"
     .incbin "alpha.bin"
     .section .beta,"a"
     .incbin "beta.bin"
+    .endif
 .endif
 .section .task,"ax"
     .incbin "worker.bin"

@@ -226,6 +226,7 @@ fn prepare_image(slot: usize, bytes: &[u8], seed: impl Into<u16>, limit: u8) -> 
     Some(())
 }
 
+#[cfg(not(all(workspace, not(runtime))))]
 pub fn request(op: u64) -> u64 {
     // SAFETY: peer trap handlers cannot reenter. While jobs run the peer is parked.
     unsafe {

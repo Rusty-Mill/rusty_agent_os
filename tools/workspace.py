@@ -11,7 +11,7 @@ p.add_argument('--bundle',type=Path,default=Path('.'))
 p.add_argument('--disk',type=Path,required=True)
 p.add_argument('--id',type=int,choices=[83,96,97],default=83)
 p.add_argument('--cut',action='store_true')
-actions=['mkdir','create','open','list','remove','usage','read','write','exchange','snapshot','inspect','compare']
+actions=['mkdir','create','open','list','remove','usage','read','write','exchange','snapshot','inspect','compare','restore','audit']
 p.add_argument('action',choices=actions)
 p.add_argument('args',nargs='*')
 a=p.parse_args()
@@ -21,8 +21,8 @@ if (a.disk.is_symlink() or not a.disk.is_file() or a.disk.stat().st_size not in 
     p.error('expected a disposable WSP1 or WSP2 disk')
 op=actions.index(a.action)+1
 packet=bytearray(1088)
-if a.cut and op not in (8,9,10):
-    p.error('cut requires write, exchange or snapshot')
+if a.cut and op not in (8,9,10,13):
+    p.error('cut requires write, exchange, snapshot or restore')
 if op in (7,8):
     if len(a.args)!=3:
         p.error('expected HANDLE OFFSET HOST_FILE')
@@ -39,7 +39,11 @@ if op in (7,8):
             p.error('expected 1 to 512 bytes')
         packet[64:64+len(payload)]=payload
     struct.pack_into('<III',packet,44,int(h),int(pos),len(payload))
-elif a.action in ('snapshot','inspect','compare'):
+elif a.action=='audit':
+    if a.args:
+        p.error('audit takes no arguments')
+    struct.pack_into('<I',packet,44,1)
+elif a.action in ('snapshot','inspect','compare','restore'):
     if len(a.args)!=(2 if a.action=='compare' else 1) or any(x not in ('1','2','3') for x in a.args):
         p.error('expected revision 1, 2 or 3')
     struct.pack_into('<I',packet,44,int(a.args[0]))
@@ -100,7 +104,9 @@ if a.action=='inspect':
     raise SystemExit
 
 data=launch(a,packet,'workspace',b'WSP1')
-if a.action=='list':
+if a.action=='audit':
+    result=[dict(sequence=seq,slot=slot) for seq,slot in struct.iter_unpack('<II',data)]
+elif a.action=='list':
     result=[n.rstrip(b'\0').decode() for n, in struct.iter_unpack('<12s',data)]
 elif a.action=='usage':
     result=dict(zip(['entries','bytes','blocks','free_blocks'],struct.unpack('<4I',data)))

@@ -62,6 +62,8 @@ case ${2-worker} in
         (cd "$work"
          if [ "$#" -gt 0 ]; then set -- --defsym m1=1; fi
          if [ "$agents" = yes ]; then set -- "$@" --defsym agents=1; fi
+         # This loader-only profile never dispatches built-in job images.
+         if [ "$workspace_mode" = yes ] && [ "$runtime" = no ]; then set -- "$@" --defsym history=1; fi
          case $variant in
              m1-registry|m1-pair-pressure|m1-directory|m1-directory-pressure|m1-store|m1-store-cut) set -- "$@" --defsym registry=1 ;;
          esac

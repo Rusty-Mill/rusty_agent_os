@@ -41,6 +41,7 @@ extern "C" fn dispatch(op: u64, rsp0: u64) -> u64 {
         (0x70000, 0xc00) => {
             (if cfg!(directory) { 0x10000 } else { 0x1000 }) | super::scheduler::usage()
         }
+        #[cfg(not(all(workspace, not(runtime))))]
         (0x70000, 0x600..=0x6ff | 0x800..=0xa00) if CALL.load(Ordering::Relaxed) => {
             super::scheduler::request(op)
         }
