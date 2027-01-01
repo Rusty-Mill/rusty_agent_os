@@ -59,7 +59,11 @@ fn run(seed: u64) -> u8 {
         if trap((7 << 60) | route | u64::from(n)) != 0x320 {
             panic!()
         }
-        let reply = trap((10 << 60) | 8);
+        let ticks = if cfg!(drop_reply) && n == 4 { 2 } else { 8 };
+        let reply = trap((10 << 60) | ticks);
+        if cfg!(drop_reply) && reply == 0x326 {
+            return 249;
+        }
         if reply >> 32 != (9 << 28) | (route >> 32) || reply as u32 > 255 {
             panic!()
         }
