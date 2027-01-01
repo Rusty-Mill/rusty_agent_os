@@ -68,6 +68,8 @@ def build(output, mill_archive, mux_archive=None, attest_cli=None):
                 'bin/workbench': HERE / 'launch.py',
                 'bin/dispatch-bridge': HERE / 'console/dispatch_bridge.py',
                 'console/claude_dispatch.py': HERE / 'console/claude_dispatch.py',
+                'console/dispatch_providers.py': HERE / 'console/dispatch_providers.py',
+                'console/decision.py': HERE / 'console/decision.py',
                 'bin/raos-mux': stage / 'mux/raos-mux',
                 'bin/attest-cli': attest_cli,
                 'console/control.py': HERE / 'console/control.py',

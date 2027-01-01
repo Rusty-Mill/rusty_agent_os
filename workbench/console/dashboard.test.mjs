@@ -282,7 +282,7 @@ test('open a binding in another workspace after history loads, then wipe on lock
   assert.equal(post.method, 'POST');
   assert.equal(post.headers['Content-Type'], 'application/json');
   assert.ok(post.headers.Authorization);
-  assert.deepEqual(JSON.parse(post.body), {nonce, name: 'Willow', workspace: id, head, task: 'Edit'});
+  assert.deepEqual(JSON.parse(post.body), {nonce, provider: 'claude', name: 'Willow', workspace: id, head, task: 'Edit'});
   $('dashboard-open').click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal($('workspaces').value, head);
@@ -307,13 +307,72 @@ test('revoke keeps old run rights disabled while the new snapshot is in flight',
 const claude = {name: 'Willow', provider: 'claude'};
 const nonce = 'd'.repeat(32);
 const ready = {...registered, external: [target, claude],
-  dispatch: {nonce, state: 'idle', run: null, workspace: null, name: null}};
+  dispatch: {nonce, providers: ['claude'], provider: null, state: 'idle', run: null, workspace: null, name: null}};
 function prepare(ui, text = '  Edit the note.\nReport.  ', name = claude.name) {
   ui('target').value = name;
   ui('target').change();
   ui('task').value = text;
   ui('prepare').click();
 }
+
+for (const label of ['Codex', 'Hermes']) {
+  test(`${label} dispatch confirms the selected profile and mediated decision`, async () => {
+    const {panel, ui, replies, calls, prompts} = setup();
+    const provider = label.toLowerCase();
+    const profile = {name: 'Oak', provider};
+    const dispatch = {...ready.dispatch, providers: ['claude', provider], provider: 'claude'};
+    replies.push({...ready, external: [claude, profile], dispatch}, {ok: true}, ready);
+    await panel.refresh(workspace);
+    prepare(ui, 'Edit', profile.name);
+    assert.equal(ui('dispatch').disabled, false);
+    assert.ok(ui('dispatch').textContent.includes(label));
+    await ui('dispatch').click();
+    assert.equal(calls.length, 1);
+    for (const detail of [label, 'Oak', 'usage', 'local CLI', 'fixed decision', 'Workbench', 'Rusty MCP']) {
+      assert.ok(prompts[0].includes(detail), detail);
+    }
+    assert.doesNotMatch(prompts[0], /Claude|receives the task, IDs/);
+    assert.match(prompts[0], /task text only/);
+    await ui('dispatch').click();
+    assert.ok(ui('status').textContent.includes(label));
+    assert.deepEqual(calls[1], ['POST', '/api/dashboard/dispatch',
+      {nonce, provider, name: 'Oak', workspace: id, head, task: 'Edit'}]);
+  });
+}
+
+test('disabled, missing and non-dispatch providers never authorize a manual draft', async () => {
+  for (const providers of [undefined, [], 'claude', ['codex'], ['Claude'], ['mcp']]) {
+    const {panel, ui, replies, prompts} = setup();
+    const profile = providers?.[0] === 'mcp' ? {...claude, provider: 'mcp'} : claude;
+    replies.push({...ready, external: [profile], dispatch: {...ready.dispatch, providers}}, ready);
+    await panel.refresh(workspace);
+    prepare(ui);
+    assert.ok(ui('brief').value);
+    assert.equal(ui('dispatch').disabled, true);
+    await ui('dispatch').click();
+    await panel.refresh(workspace);
+    await ui('dispatch').click();
+    assert.deepEqual(prompts, []);
+  }
+});
+
+test('stale draft cannot follow a disabled provider or a rebound profile', async () => {
+  const {panel, ui, replies, prompts} = setup();
+  replies.push(ready, {...ready, dispatch: {...ready.dispatch, providers: ['codex']}}, ready,
+    {...ready, external: [{...claude, provider: 'codex'}], dispatch: {...ready.dispatch, providers: ['codex']}});
+  await panel.refresh(workspace);
+  prepare(ui);
+  await panel.refresh(workspace);
+  assert.equal(ui('dispatch').disabled, true);
+  assert.doesNotMatch(ui('hint').textContent, /sending to/);
+  await panel.refresh(workspace);
+  await ui('dispatch').click();
+  prepare(ui);
+  await panel.refresh(workspace);
+  assert.equal(ui('target').value, '?');
+  await ui('dispatch').click();
+  assert.deepEqual(prompts, []);
+});
 
 test('unknown daemon outcome prevents a new dispatch even after preparation', async () => {
   const {panel, ui, replies} = setup();
@@ -325,7 +384,7 @@ test('unknown daemon outcome prevents a new dispatch even after preparation', as
 
 test('explicit confirmation sends one pinned task, not the brief or a local grant', async () => {
   const {panel, ui, calls, replies, prompts} = setup();
-  replies.push(ready, {ok: true}, {...ready, dispatch: {...ready.dispatch, nonce: run, state: 'working'}});
+  replies.push(ready, {ok: true}, {...ready, dispatch: {...ready.dispatch, nonce: run, state: 'working', provider: 'claude'}});
   await panel.refresh(workspace);
   prepare(ui);
   assert.equal(ui('dispatch')?.disabled, false);
@@ -339,7 +398,7 @@ test('explicit confirmation sends one pinned task, not the brief or a local gran
   await ui('dispatch').click();
   await pending;
   assert.deepEqual(calls.slice(1), [['POST', '/api/dashboard/dispatch',
-    {nonce, name: 'Willow', workspace: id, head, task}], ['GET', '/api/dashboard']]);
+    {nonce, provider: 'claude', name: 'Willow', workspace: id, head, task}], ['GET', '/api/dashboard']]);
   assert.equal(ui('brief').value, '');
   assert.match(ui('dispatch-status').textContent, /working/i);
   prepare(ui);
@@ -375,16 +434,18 @@ test('only a current, URL-free Claude draft with a live nonce can reach confirma
   assert.deepEqual(prompts, []);
 });
 
-test('live and historical Claude runs open read-only without a provider or grant', async () => {
+test('live and historical provider runs retain identity after forgetting a profile', async () => {
   const {panel, ui, calls, replies, opened} = setup();
-  const binding = {name: claude.name, workspace: id, run};
+  const binding = {name: 'Oak', provider: 'hermes', workspace: id, run};
   replies.push({...ready, dispatch: {nonce, state:'working', phase:'running', ...binding}},
-    {...snapshot, claude_runs: [binding]});
+    {...snapshot, provider_runs: [binding, {...target, run: head, workspace: id}]});
   await panel.refresh(workspace);
-  assert.match(ui('dispatch-status').textContent, /running/);
+  assert.match(ui('dispatch-status').textContent, /Hermes.*Oak.*running/);
+  assert.match(ui('dispatch-review').textContent, /Hermes/);
   ui('dispatch-review').click();
   await panel.refresh(workspace);
   assert.equal(ui('claude-history').hidden, false);
+  assert.match(ui('claude-recent').dataset.options, /Hermes.*Oak.*Codex.*Maple/);
   ui('claude-open').click();
   assert.deepEqual(opened, [binding, binding]);
   assert.ok(calls.every(([method]) => method === 'GET'));
@@ -395,21 +456,23 @@ test('live and historical Claude runs open read-only without a provider or grant
 
 test('dispatch review opens only its own binding, even without recent history, and wipes on lock', async () => {
   const {panel, ui, replies, opened} = setup();
-  const binding = {name: claude.name, workspace: head, run};
-  const result = state => ({...ready, dispatch: {nonce, state, ...binding}});
+  const binding = {...target, workspace: head, run};
+  const result = state => ({...ready, dispatch: {nonce, providers: ['codex'], state, ...binding}});
   replies.push(result('review'), result('failed'), result('unknown'), result('review'));
   await panel.refresh(workspace);
-  assert.match(ui('dispatch-status').textContent, /review/i);
+  assert.match(ui('dispatch-status').textContent, /Codex.*review/i);
   assert.equal(ui('dispatch-review').hidden, false);
   ui('dispatch-review').click();
   for (const state of ['failed', 'unknown']) {
     await panel.refresh(workspace);
-    assert.match(ui('dispatch-status').textContent, new RegExp(`${state}.*timeline`, 'i'));
+    assert.match(ui('dispatch-status').textContent, new RegExp(`Codex.*${state}.*timeline`, 'i'));
     assert.equal(ui('dispatch-review').hidden, true);
     ui('dispatch-review').click();
   }
   await panel.refresh(workspace);
+  prepare(ui, 'Edit', target.name);
   panel.lock();
+  assert.doesNotMatch(ui('dispatch-review').textContent + ui('dispatch').textContent, /Codex/);
   assert.equal(ui('dispatch-status').textContent, '');
   assert.equal(ui('dispatch-review').hidden, true);
   ui('dispatch-review').click();

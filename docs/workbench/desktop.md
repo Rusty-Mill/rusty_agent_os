@@ -18,22 +18,22 @@ For subsequent starts run `~/workbench-06/bin/workbench`. Open the loopback URL 
 
 After an ambiguous operation, check the timeline before acting. The dashboard may discard a local capability while the corresponding daemon grant lives until expiry (up to five minutes). A confirmed busy refusal preserves the grant for explicit revocation. Do not automatically repeat a change.
 
-## 0.7 preview · Claude dispatch
+## 0.7 preview · provider dispatch
 
-The external profile registry stores local labels, not provider accounts. Preparing a brief does not contact anyone. Codex, Hermes and generic MCP recipients are manual handoffs. Only Claude dispatch is supported in this preview, and it is disabled by default.
+The external profile registry stores local labels, not provider accounts. Preparing a brief does not contact anyone. Dispatch is off by default. Generic MCP recipients remain manual. Enable only the providers you trust.
 
-On a dedicated trusted Linux account, use the full package, a trusted installed Claude CLI already signed in, and a private terminal. Start `bin/workbench --claude /absolute/path/to/claude`. The CLI runs as the owner; it must be trusted like the launcher and its local configuration. Never supply a model-generated executable or run untrusted local code on this account. Do not share the browser code.
+On a dedicated trusted Linux account, use the full package, trusted signed-in CLIs, and a private terminal. Start `bin/workbench --codex /absolute/path/to/codex --hermes /absolute/path/to/hermes --claude /absolute/path/to/claude` with any subset of those flags. The CLI runs as the owner; it must be trusted like the launcher and its local configuration. Never supply a model-generated executable or run untrusted local code on this account. Do not share the browser code.
 
 1. Select the starter workspace. Revoke any existing local grant for it.
-2. Register a Claude profile, select it and prepare a task such as “Run the scoped edit-note once and report the run ID.” This is a fixed edit, not open-ended code generation.
-3. Review the task, recipient, workspace and revision. Confirm only if willing to send the task and metadata to the signed-in Claude account and incur possible usage charges. Never enter confidential text. One dispatch can be active at a time. All Claude labels use that same account.
+2. Register a profile for an enabled provider, select it and prepare a task such as “Run the scoped edit-note once.” This is a fixed edit, not open-ended code generation.
+3. Review the task, recipient, workspace and revision. Confirm only if willing to send the task and metadata to the selected provider and incur possible usage charges. Never enter confidential text. One dispatch can be active at a time. Labels do not select accounts. Workbench does not retry with another provider.
 4. Inspect the daemon-backed result. Only the owner may accept or reject it. Export evidence separately. Forgetting a label does not revoke provider credentials.
 
-The model can request scope, one edit-note start at the approved revision (5 seconds), and its status through Rusty MCP. The trusted local bridge consumes the start opportunity before calling the daemon. The temporary grant lasts at most 120 seconds; the controller attempts earlier revocation. This is not a sandbox for third-party local binaries. Workspace file contents and credentials are not part of the task brief. The dashboard does not persist task text; provider-side retention is separate.
+Claude can request scope, one edit-note start at the approved revision (5 seconds), and its status through Rusty MCP. Codex and Hermes instead receive a text classification task, not a Workbench connection. Only an exact positive decision allows Workbench to submit the fixed operation through Rusty MCP. The model cannot choose the workspace, head, command or arguments. The trusted local bridge consumes the start opportunity before calling the daemon. The temporary grant lasts at most 120 seconds; the controller attempts earlier revocation. This is not a sandbox for third-party local binaries. Workspace file contents and credentials are not part of the task brief. The dashboard does not persist task text; provider-side retention is separate.
 
-After the bridge receives a run ID and the daemon confirms it under the live grant, **Monitor Claude run** opens that run even if Claude has not exited. Use **Attach read-only** for redacted events. A short edit may finish before the first poll. Worker completion does not imply that review or promotion has occurred.
+After the bridge receives a run ID and the daemon confirms it under the live grant, the monitor opens that run while dispatch is active. Use **Attach read-only** for redacted events. A short edit may finish before the first poll. Worker completion does not imply that review or promotion has occurred.
 
-**Claude run history** retains the last 20 observed references in the private dashboard directory. Each reference stores only the profile name at dispatch, workspace ID and run ID. Removing a profile does not erase history. Restart without `--claude` to inspect a saved run without enabling dispatch. Opening a reference loads daemon events; it does not restore a grant, resume Claude or repeat a task.
+**Run history** retains the last 20 observed references in the private dashboard directory. Each reference stores only the provider, profile name at dispatch, workspace ID and run ID. Removing a profile does not erase history. Restart without provider flags to inspect a saved run without enabling dispatch. Opening a reference loads daemon events; it does not restore a grant, resume a provider or repeat a task.
 
 Locking the display is not cancellation. After lost responses, interrupted shutdown, or an unknown outcome, check the workspace timeline before doing anything else. A crash before the reference is saved can leave a run visible only there. No automatic replay. Restart clears active dispatch status and grants.
 

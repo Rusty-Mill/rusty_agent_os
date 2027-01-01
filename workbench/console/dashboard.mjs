@@ -3,7 +3,9 @@ import {withDeadline} from './model.mjs';
 const base = '/api/dashboard';
 const validId = id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
 const validName = name => typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(name);
-const validExternal = agent => validName(agent?.name) && ['claude', 'codex', 'hermes', 'mcp'].includes(agent.provider);
+const labels = {claude: 'Claude', codex: 'Codex', hermes: 'Hermes'};
+const validExternal = agent => validName(agent?.name) && typeof agent.provider === 'string' &&
+  (agent.provider === 'mcp' || Object.hasOwn(labels, agent.provider));
 
 export function makeBrief(workspace, task, recipient) {
   if (recipient !== undefined && !validExternal(recipient)) return '';
@@ -56,8 +58,12 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
   const task = ui('task'), brief = ui('brief');
   const send = ui('dispatch'), progress = ui('dispatch-status');
   const review = ui('dispatch-review');
-  const queued = 'Queued for Claude.';
   let preparedNonce, submittedNonce;
+  function enabledRecipient(dispatch = snapshot?.dispatch) {
+    const providers = dispatch?.providers;
+    return recipient && Object.hasOwn(labels, recipient.provider) && Array.isArray(providers) &&
+      providers.includes(recipient.provider) && target.value === recipient.name;
+  }
   function clearBrief() {
     preparedNonce = undefined;
     send.disabled = true;
@@ -87,9 +93,9 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     render();
     ui('hint').textContent = brief.value ? 'Review and copy manually. Nothing sent or granted.'
       : 'Select a workspace and enter 1–800 characters without keys or control characters.';
-    if (!send.disabled) ui('hint').textContent = 'Review the task before sending to Claude. Nothing sent yet.';
-    if (preparedNonce && recipient?.provider === 'claude' && brief.value && unsafeTask()) {
-      ui('hint').textContent = 'Manual handoff only. Remove URLs and control characters to send to Claude.';
+    if (!send.disabled) ui('hint').textContent = `Review the task before sending to ${labels[recipient.provider]}. Nothing sent yet.`;
+    if (preparedNonce && enabledRecipient() && brief.value && unsafeTask()) {
+      ui('hint').textContent = 'Manual handoff only. Remove URLs and control characters before sending.';
     }
   });
 
@@ -101,16 +107,16 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     const dispatch = snapshot?.dispatch;
     if (!validId(dispatch?.nonce) || dispatch.nonce !== preparedNonce || dispatch.nonce === submittedNonce ||
         !['idle', 'review', 'failed'].includes(dispatch.state) ||
-        unsafeTask() || recipient?.provider !== 'claude' || target.value !== recipient.name || !brief.value ||
+        unsafeTask() || !enabledRecipient() || !brief.value ||
         brief.value !== makeBrief(workspace, task.value, recipient)) return null;
-    return {nonce: preparedNonce, name: recipient.name, workspace: workspace.id, head: workspace.head,
+    return {nonce: preparedNonce, provider: recipient.provider, name: recipient.name, workspace: workspace.id, head: workspace.head,
       task: task.value.trim()};
   }
 
   function reviewBinding() {
     const item = snapshot?.dispatch;
     if (!['working', 'review'].includes(item?.state) || !validName(item.name) || !validId(item.workspace) || !validId(item.run)) return null;
-    return {name: item.name, workspace: item.workspace, run: item.run};
+    return {name: item.name, provider: item.provider, workspace: item.workspace, run: item.run};
   }
   review.addEventListener('click', () => {
     const binding = reviewBinding();
@@ -119,7 +125,7 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
 
   const history = ui('claude-recent');
   ui('claude-open').addEventListener('click', () => {
-    const row = snapshot?.claude_runs?.find(r => r.run === history.value);
+    const row = snapshot?.provider_runs?.find(r => r.run === history.value);
     if (!writing && row && validId(row.workspace) && validId(row.run)) openRun(row);
   });
 
@@ -127,20 +133,22 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     const agent = selected();
     const busy = !snapshot || Boolean(writing);
     send.hidden = progress.hidden = !snapshot?.dispatch;
+    send.textContent = enabledRecipient() ? `Send to ${labels[recipient.provider]}…` : 'Send to provider…';
     send.disabled = busy || !dispatchBody();
     review.hidden = !reviewBinding();
     review.disabled = busy;
     const state = snapshot?.dispatch?.state;
-    review.textContent = state === 'working' ? 'Monitor Claude run' : 'Review Claude run';
+    const label = labels[snapshot?.dispatch?.provider] ?? 'Provider';
+    review.textContent = `${state === 'working' ? 'Monitor' : 'Review'} ${label} run`;
     ui('claude-open').disabled = busy || !history.value;
     progress.textContent = !state || state === 'idle' ? ''
       : state === 'working' && !review.hidden && snapshot.dispatch.phase
-        ? `Claude · ${snapshot.dispatch.name} · worker ${snapshot.dispatch.phase} · awaiting provider exit`
-      : state === 'working' ? 'Claude is working…'
-      : !review.hidden ? 'Claude run ready for manual review.'
-      : state === 'failed' ? 'Claude dispatch failed. Check the timeline.'
-      : 'Claude outcome unknown. Check the timeline before restarting Workbench.';
-    if (state && state !== 'idle' && ui('status').textContent === queued) ui('status').textContent = '';
+        ? `${label} · ${snapshot.dispatch.name} · worker ${snapshot.dispatch.phase} · awaiting provider exit`
+      : state === 'working' ? `${label} is working…`
+      : !review.hidden ? `${label} run ready for manual review.`
+      : state === 'failed' ? `${label} dispatch failed. Check the timeline.`
+      : `${label} outcome unknown. Check the timeline before restarting Workbench.`;
+    if (state && state !== 'idle' && ui('status').textContent.startsWith('Queued for ')) ui('status').textContent = '';
     ui('forget').disabled = busy || !recipient;
     ui('prepare').disabled = busy || recipient === null;
     ui('external-register').disabled = externalName.disabled = provider.disabled = target.disabled = busy;
@@ -178,7 +186,7 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
     delete ui('evidence').dataset.state;
     ui('panel').hidden = true;
     send.hidden = progress.hidden = review.hidden = true;
-    progress.textContent = '';
+    send.textContent = review.textContent = progress.textContent = '';
     ui('external').open = false;
     submittedNonce = undefined;
     task.value = '';
@@ -218,10 +226,11 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
         if (!validExternal(item) || names.has(item.name)) throw new Error();
         names.add(item.name);
       }
-      if (brief.value && preparedNonce !== value.dispatch?.nonce) clearBrief();
+      if (brief.value && (preparedNonce !== value.dispatch?.nonce ||
+          enabledRecipient() !== enabledRecipient(value.dispatch))) clearBrief();
       snapshot = {...value, external};
-      const runs = value.claude_runs ?? [];
-      options(history, runs.map(r => [r.run, `${r.name} · ${r.run.slice(0, 10)} · ${r.workspace.slice(0, 8)}`]));
+      const runs = value.provider_runs ?? [];
+      options(history, runs.map(r => [r.run, `${labels[r.provider]} · ${r.name} · ${r.run.slice(0, 10)} · ${r.workspace.slice(0, 8)}`]));
       ui('claude-history').hidden = !runs.length;
       if (recipient && !external.some(a => a.name === recipient.name && a.provider === recipient.provider)) {
         recipient = null;
@@ -263,9 +272,15 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
       return;
     }
     if (body) {
-      if (!ask(`Send to Claude as ${body.name}? This may use your paid account.\n` +
+      const label = labels[body.provider];
+      const route = ['codex', 'hermes'].includes(body.provider)
+        ? `${label} returns a fixed decision to Workbench, which calls Rusty MCP. ` : '';
+      if (!ask(`Send to ${label} as ${body.name}? This may incur paid ${label} usage.\n` +
           `Workspace ${body.workspace}\nHead ${body.head}\n` +
-          'Claude receives the task, IDs and metadata. Local CLI instructions may also apply. Allow one edit-note (5000 ms worker limit), ' +
+          (route ? `Workbench sends ${label} the task text only, without workspace IDs. `
+                 : `${label} receives the task, IDs and metadata. `) +
+          'Your local CLI instructions and policies may apply. ' +
+          route + 'Allow one edit-note (5000 ms worker limit), ' +
           `manual review, no promotion.\n\nTask:\n${body.task}`)) return;
       submittedNonce = body.nonce;
       clearBrief();
@@ -289,7 +304,7 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
       if (action === 'external') externalName.value = '';
       if (action === 'register') name.value = '';
       ui('status').textContent = {
-        dispatch: queued,
+        dispatch: body && `Queued for ${labels[body.provider]}.`,
         forget: `Forgot ${agent?.name} (${agent?.provider}).`,
         external: `Registered ${agent?.name} (${agent?.provider}). No access granted.`,
         register: `Registered ${agent?.name}.`,
@@ -311,7 +326,7 @@ export function createDashboard($, request, openRun, denied, ask = text => confi
       if (body) {
         ui('status').textContent = error?.status === 409
           ? 'Dispatch refused. Refresh and check the profile and workspace head.'
-          : 'Claude outcome unknown. Check the timeline and refresh the dashboard.';
+          : `${labels[body.provider]} outcome unknown. Check the timeline and refresh the dashboard.`;
         return;
       }
       if (externalAction) {
