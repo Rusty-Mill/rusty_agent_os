@@ -1,0 +1,2 @@
+#!/bin/busybox sh
+exec /opt/bin/qemu-real -L /opt/share/qemu -bios /opt/share/seabios/bios-256k.bin "$@"

@@ -16,6 +16,6 @@ For the first feature, write down the user action, expected result, failure case
 
 ## Verification
 
-For documentation, run `git diff --check origin/main` and inspect `git status --short` for untracked files. Stage new files explicitly before checking the final diff. No application build or test command exists yet. With the first runnable code, document the toolchain, setup, build and test commands here and in README.md, and verify them from a clean checkout.
+For documentation, run `git diff --check origin/main` and inspect `git status --short` for untracked files. Stage new files explicitly before checking the final diff. For Linux Workbench 0.8, provision the offline Rust, Python, Node and QEMU inputs in [the qualification guide](docs/workbench/qualification.md) and run `bash tests/qualification/run.sh "$PRIVATE_PARENT/q08"` from a clean checkout. Host-only results are not guest qualification.
 
 Before requesting review, summarize the behavior change, commands run and results, and any untested assumptions. Do not push directly to `main`.
