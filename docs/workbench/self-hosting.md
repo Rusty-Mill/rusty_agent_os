@@ -50,7 +50,21 @@ workspace revisions, the ledger and local evidence. It is not a release.
 * Both attempts require exact restored files at fresh heads, the same
   verified history after a fresh-key restart and an unchanged installation.
 
-This does **not** close MillBoard #2054. A dedicated outer guest, real
-external agent with separate owner consent and spending authorization,
-and handoff to a Git review branch remain separate gates. No automatic
-installation, publication or downstream #2055 claim.
+## Private Git handoff
+
+Run only one rehearsal per scratch filesystem at a time. Git must be on the
+system path. After both history checks and restores, the harness writes a
+single local `review/<accepted-run>` branch in a fresh bare `review.git`.
+Its parent is the starting checkout commit. Only the reviewed CLI source
+blob changes. `handoff.json` identifies that branch, commit, parent and
+candidate digest. No rejected ref, checkout, configured remote or push.
+The helper consumes in-memory verified evidence, not imported JSON. Do not
+run the branch on the host. Inspect bytes without checking out code:
+
+```sh
+git -C "$PRIVATE_PARENT/new-run/review.git" for-each-ref refs/heads/review/
+```
+
+This does **not** close MillBoard #2054. A dedicated outer guest and a real
+external agent with separate owner consent and spending authorization remain
+separate gates. No automatic installation, publication or #2055 claim.
