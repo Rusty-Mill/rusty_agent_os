@@ -41,7 +41,7 @@ owner command between steps. Each console invocation boots a fresh VM.
   ties. `after CHILD PARENT` adds one fixed prerequisite before the first
   attempt. Only earlier IDs are allowed, so cycles are impossible. A child
   waits for successful completion, not simply termination. This gates order;
-  outputs do not replace inputs. Cancel a blocked child if its parent was
+  outputs do not replace inputs for `after`. Use [pipe](m1-pipelines.md) for data flow. Cancel a blocked child if its parent was
   cancelled. `pause ID` and `resume ID` affect queued work between batches,
   not an executing worker. `cancel ID` also accepts interrupted tasks.
 * The dispatcher commits each claim before execution and each completion

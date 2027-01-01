@@ -7,7 +7,8 @@ import time
 from runtime import command,hold_volume,exchange
 
 NAMES=['sum','primes']
-STATES=['absent','queued','interrupted','done','cancelled']
+STATES=['absent','queued','interrupted','done','cancelled','skipped','rejected']
+CONDITIONS=['always','even','odd']
 ERRORS={240:'missing task',241:'agent unavailable',242:'queue full',243:'invalid transition',244:'workspace failure',245:'nothing queued',246:'outcome uncertain'}
 
 
@@ -16,7 +17,9 @@ def describe(task,ask):
     spec=ask(start)
     state,attempts,lo,hi,a,b,c=[ask(start+i) for i in range(1,8)]
     settings=dict(priority='high' if state&64 else 'normal',paused=bool(state&128),
-                  after=(state>>3)&7 or None,order=attempts>>2 or None)
+                  after=(state>>3)&7 or None,order=(attempts>>2)&15 or None)
+    if spec&128:
+        settings['when']=CONDITIONS[attempts>>6]
     state&=7
     attempts&=3
     hist=a|(b<<8)|(c<<16)
@@ -24,7 +27,9 @@ def describe(task,ask):
     while hist:
         names.append('running' if hist&7==2 else STATES[hist&7])
         hist>>=3
-    return dict(task=task,agent=NAMES[spec>>6],input=spec&63,state=STATES[state],attempts=attempts,
+    if spec&128:
+        settings['source']=settings['after']
+    return dict(task=task,agent=NAMES[spec>>6&1],input=(spec&63) or None,state=STATES[state],attempts=attempts,
                 result=(lo|(hi<<8)) if state==3 else None,history=names[::-1],**settings)
 
 
@@ -33,6 +38,10 @@ def main():
     p.add_argument('--disk',required=True,type=Path)
     p.add_argument('--iso',type=Path,default=Path('agents.iso'))
     sub=p.add_subparsers(dest='action',required=True)
+    pipe=sub.add_parser('pipe')
+    pipe.add_argument('--when',choices=CONDITIONS,default='always')
+    pipe.add_argument('agent',choices=NAMES)
+    pipe.add_argument('source',type=int,choices=range(1,8))
     sub.add_parser('agents')
     sub.add_parser('next')
     sub.add_parser('run').add_argument('budget',type=int,choices=range(1,5))
@@ -59,7 +68,7 @@ def main():
                 proc.stdin.write(bytes([ord(op),job,arg]))
                 return exchange(proc,2)
             def start(job,seed):
-                receipt=control('N',job,seed)
+                receipt=control('X' if seed>=256 else 'N',job,seed&255)
                 if receipt[0]!=72:
                     raise SystemExit('launch denied')
                 return receipt[1]
@@ -114,6 +123,8 @@ def main():
                 if a.parent>=a.task:
                     raise SystemExit('dependency must refer to an earlier task')
                 seed=224+(a.task-1)*(a.task-2)//2+a.parent-1
+            elif a.action=='pipe':
+                seed=256+16*CONDITIONS.index(a.when)+8*NAMES.index(a.agent)+a.source
             elif a.action=='submit':
                 seed=NAMES.index(a.agent)*64+a.value
             elif a.action=='next':

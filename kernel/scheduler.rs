@@ -149,7 +149,7 @@ pub fn busy() -> bool {
 }
 
 #[cfg(registry)]
-pub fn start(slot: usize, bytes: &[u8], seed: u8, limit: u8) -> bool {
+pub fn start(slot: usize, bytes: &[u8], seed: impl Into<u16>, limit: u8) -> bool {
     // SAFETY: serialized peer trap. Preserve the sibling's parked frame,
     // current tick count and place in the rotation even on partial failure.
     unsafe {
@@ -208,7 +208,7 @@ pub fn step() -> u64 {
 }
 
 #[cfg(loader)]
-fn prepare_image(slot: usize, bytes: &[u8], seed: u8, limit: u8) -> Option<()> {
+fn prepare_image(slot: usize, bytes: &[u8], seed: impl Into<u16>, limit: u8) -> Option<()> {
     if !(1..=LIMIT).contains(&limit) {
         return None;
     }
@@ -217,7 +217,7 @@ fn prepare_image(slot: usize, bytes: &[u8], seed: u8, limit: u8) -> Option<()> {
     unsafe {
         let code = (*(&raw mut POOL)).take(slot)?;
         let data = (*(&raw mut POOL)).take(slot)?;
-        if !create(slot, code, seed) {
+        if !create(slot, code, seed.into()) {
             return None;
         }
         JOBS[slot].limit = limit;
@@ -259,7 +259,7 @@ pub fn request(op: u64) -> u64 {
     TOP[0] as u64
 }
 
-fn create(i: usize, image: usize, seed: u8) -> bool {
+fn create(i: usize, image: usize, seed: impl Into<u16>) -> bool {
     // SAFETY: only reached from peer dispatch with IF clear.
     let Some(frame) = (unsafe { (*(&raw mut POOL)).take(i) }) else {
         return false;
@@ -277,7 +277,7 @@ fn create(i: usize, image: usize, seed: u8) -> bool {
         for slot in 0..15 {
             frame.add(slot).write_volatile(0);
         }
-        frame.add(8).write_volatile(seed.into()); // RDI
+        frame.add(8).write_volatile(u64::from(seed.into())); // RDI
         frame.add(9).write_volatile(PAGE[i] as u64); // RSI
         frame.add(15).write_volatile(0xd000);
         frame.add(16).write_volatile(0x23);

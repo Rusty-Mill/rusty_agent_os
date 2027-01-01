@@ -5,7 +5,7 @@ mod directory_call;
 use directory_call::{trap, VERSION};
 
 #[cfg(not(dispatch))]
-fn run(_: u8) -> u8 {
+fn run(_: u16) -> u8 {
     let kind = if cfg!(sum) { 1u32 } else { 2 };
     loop {
         let msg = trap(10 << 60);
@@ -26,6 +26,7 @@ fn run(_: u8) -> u8 {
             let value = (1..=n).sum::<u32>();
             #[cfg(primes)]
             let value = (2..=n).filter(|&v| (2..v).all(|d| v % d != 0)).count() as u32;
+            let value = if cfg!(worker_bad) { 65535 } else { value };
             0xd3000000 | (input & 0xff00) << 8 | value
         };
         if !matches!(
@@ -132,7 +133,8 @@ mod queue {
     fn kind(spec: u8) -> u8 {
         1 + ((spec >> 6) & 1)
     }
-    pub fn run(seed: u8) -> u8 {
+    pub fn run(command: u16) -> u8 {
+        let seed = command as u8;
         let Some(file) = find(*b"FILE") else {
             return IO;
         };
@@ -141,6 +143,30 @@ mod queue {
             file,
             handle: 0,
         };
+        if command >= 256 {
+            let source = seed & 7;
+            if source == 0 || seed >= 48 {
+                return INVALID;
+            }
+            let Some(mut rows) = client.load(false) else {
+                return IO;
+            };
+            if rows[source as usize - 1][0] == 0 {
+                return MISSING;
+            }
+            let Some(i) = rows.iter().position(|r| r[0] == 0) else {
+                return FULL;
+            };
+            if i < source as usize {
+                return INVALID;
+            }
+            let spec = 128 | ((seed & 8) << 3);
+            if client.agent(kind(spec)).is_none() {
+                return UNAVAILABLE;
+            }
+            rows[i] = [spec, 1 | (source << 3), (seed >> 4) << 6, 0, 0, 1, 0, 0];
+            return if client.save(&rows) { i as u8 + 1 } else { IO };
+        }
         if seed == 0 {
             return u8::from(client.agent(1).is_some())
                 | (u8::from(client.agent(2).is_some()) << 1);
@@ -250,6 +276,27 @@ mod queue {
             let Some(i) = best else {
                 return if batch { receipt } else { 245 };
             };
+            if rows[i][0] & 128 != 0 {
+                let parent = ((rows[i][1] >> 3) & 7) as usize;
+                if parent == 0 || parent > i {
+                    return INVALID;
+                }
+                let prev = rows[parent - 1];
+                let n = u16::from_le_bytes([prev[3], prev[4]]);
+                // Validate before narrowing, even for a false branch.
+                let condition = rows[i][2] >> 6;
+                if !(1..=63).contains(&n) || (condition != 0 && n & 1 != u16::from(condition - 1)) {
+                    transition(&mut rows[i], if (1..=63).contains(&n) { 5 } else { 6 });
+                    if !client.save(&rows) {
+                        return IO;
+                    }
+                    if !batch {
+                        return i as u8 + 1;
+                    }
+                    continue;
+                }
+                rows[i][0] = (rows[i][0] & 192) | n as u8;
+            }
             let role = kind(rows[i][0]);
             let Some(agent) = client.agent(role) else {
                 if !batch {
@@ -263,11 +310,23 @@ mod queue {
             if !client.save(&rows) {
                 return IO;
             }
-            let token = ((i as u32 + 1) << 4) | u32::from(rows[i][2]);
+            let token = ((i as u32 + 1) << 4) | u32::from(rows[i][2] & 3);
             let cmd =
                 0xd2000000 | (u32::from(role) << 16) | (token << 8) | u32::from(rows[i][0] & 63);
             let answer = client.call(agent, cmd);
-            let Some(answer) = answer.filter(|w| w >> 16 == 0xd300 | token) else {
+            // Validate a reply before allowing its value into another request.
+            let n = cmd & 63;
+            let Some(answer) = answer.filter(|w| {
+                let value = w & 65535;
+                w >> 16 == 0xd300 | token
+                    && if role == 1 {
+                        value == n * (n + 1) / 2
+                    } else if n == 1 {
+                        value == 0
+                    } else {
+                        (1..=(n + 1) / 2).contains(&value)
+                    }
+            }) else {
                 if !batch {
                     return 246;
                 }
@@ -301,7 +360,7 @@ extern "C" fn start(seed: u64) -> ! {
     if unsafe { (&raw const VERSION).read_volatile() } != 1 {
         panic!()
     }
-    let code = run(seed as u8);
+    let code = run(seed as u16);
     exit(0x700 | u64::from(code))
 }
 
