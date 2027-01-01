@@ -1,4 +1,4 @@
-# Included in .boot by entry.S for the single-task image only.
+# Included in .boot by entry.S for userspace images.
 .balign 16
 tss:
     .long 0
@@ -8,17 +8,56 @@ tss:
 
 .balign 16
 idt:
+.ifdef m1
+    .zero 6 * 16
+    .word service_invalid, 8
+    .byte 0, 0x8e             # invalid opcode (no error word)
+    .zero 10
+    .zero (13 - 7) * 16
+    .word service_fault, 8
+    .byte 0, 0x8e             # general protection
+    .zero 10
+    .word service_fault, 8
+    .byte 0, 0x8e             # hardware page fault only
+    .zero 10
+    .zero (32 - 15) * 16
+    .word service_tick, 8
+    .byte 0, 0x8e             # IRQ0 only; not callable via user INT
+    .zero 10
+    .zero (128 - 33) * 16
+.else
     .zero 128 * 16
+.endif
     .word serial_gate, 8
     .byte 0, 0xee             # present, DPL3, 64-bit interrupt gate
     .zero 10
+.ifdef m1
+    .word ipc_gate, 8
+    .byte 0, 0xee
+    .zero 10
+.endif
 idtr:
     .word idtr - idt - 1
     .quad idt
 
 .global launch_task
 launch_task:
-    # RDI holds the boot argument. Clear the sole writable user page.
+.ifdef m1
+    # The last RX page extends past the 32 KiB BIOS payload. Clear its
+    # uncovered tail before any job can read stale firmware bytes.
+    push %rdi
+    mov $0xfc00, %edi
+    mov $128, %ecx
+    xor %eax, %eax
+    rep stosq
+    pop %rdi
+    call init_timer
+    # No FPU context switching in this integer-only fixture.
+    mov %cr0, %rax
+    or $8, %rax
+    mov %rax, %cr0
+.endif
+    # RDI holds the boot argument. Clear the initial writable user page.
     mov %rdi, %rsi
     mov $0x20000, %edi
     mov $512, %ecx
@@ -59,6 +98,10 @@ launch_task:
 serial_gate:
     cmpw $0x23, 8(%rsp)
     jne fail
+.ifdef m1
+    cmpq $0x70000, tss+4(%rip)
+    jne service_denied
+.endif
     push %rdx
     mov $0x3fd, %dx
     cmp $256, %rax
@@ -88,5 +131,12 @@ fail:
     hlt
     jmp fail
 
+.ifdef m1
+    .include "kernel/ipc.S"
+    .section .alpha,"a"
+    .incbin "alpha.bin"
+    .section .beta,"a"
+    .incbin "beta.bin"
+.endif
 .section .task,"ax"
     .incbin "worker.bin"

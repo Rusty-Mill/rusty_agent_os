@@ -49,15 +49,16 @@ def probe(argv, profile, trace):
         sys.exit(f'ring-3 serial IPC mismatch in {trace}')
 
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('output', type=Path)
-out = parser.parse_args().output
-out.mkdir()
-image = out / 'k0.iso'
-logs = out / 'gate'
-subprocess.run(['sh', 'tools/build-kernel.sh', str(image)], check=True)
-subprocess.run([sys.executable, 'tools/k0.py', str(image), str(logs),
-                '--timeout', '3'], check=True)
-report = json.loads((logs / 'results.json').read_text())
-for profile in (None, 'Worker', 'Bogus!', 'INVALID'):
-    probe(report['cases'][0]['argv'], profile, out / f'{profile}.trace')
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    out = parser.parse_args().output
+    out.mkdir()
+    image = out / 'k0.iso'
+    logs = out / 'gate'
+    subprocess.run(['sh', 'tools/build-kernel.sh', str(image)], check=True)
+    subprocess.run([sys.executable, 'tools/k0.py', str(image), str(logs),
+                    '--timeout', '3'], check=True)
+    report = json.loads((logs / 'results.json').read_text())
+    for profile in (None, 'Worker', 'Bogus!', 'INVALID'):
+        probe(report['cases'][0]['argv'], profile, out / f'{profile}.trace')

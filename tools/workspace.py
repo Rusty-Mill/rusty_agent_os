@@ -1,0 +1,67 @@
+"""Run a workspace operation in a fresh guest on a disposable disk."""
+import argparse
+import json
+from pathlib import Path
+import re
+import struct
+from file_guest import launch
+
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument('--bundle',type=Path,default=Path('.'))
+p.add_argument('--disk',type=Path,required=True)
+p.add_argument('--id',type=int,choices=[83,96,97],default=83)
+p.add_argument('--cut',action='store_true')
+actions=['mkdir','create','open','list','remove','usage','read','write']
+p.add_argument('action',choices=actions)
+p.add_argument('args',nargs='*')
+a=p.parse_args()
+if (a.disk.is_symlink() or not a.disk.is_file() or a.disk.stat().st_size!=16384
+        or a.disk.read_bytes()[:8]!=b'RAOSWSP1'):
+    p.error('expected a disposable RAOSWSP1 disk')
+op=actions.index(a.action)+1
+packet=bytearray(1088)
+if a.cut and op!=8:
+    p.error('cut requires write')
+if op in (7,8):
+    if len(a.args)!=3:
+        p.error('expected HANDLE OFFSET HOST_FILE')
+    h,pos,path=a.args
+    if not h.isdecimal() or not pos.isdecimal() or not 0<int(h)<=0xffffffff or not 0<=int(pos)<=3072:
+        p.error('invalid handle or byte offset')
+    payload=b''
+    if op==8:
+        if not Path(path).is_file():
+            p.error('expected a regular file')
+        with open(path,'rb') as stream:
+            payload=stream.read(513)
+        if not 1<=len(payload)<=512:
+            p.error('expected 1 to 512 bytes')
+        packet[64:64+len(payload)]=payload
+    struct.pack_into('<III',packet,44,int(h),int(pos),len(payload))
+elif op==6:
+    if a.args:
+        p.error('usage takes no path')
+else:
+    if len(a.args)!=1 and not (op==4 and not a.args):
+        p.error('expected one relative path')
+    parts=a.args[0].split('/') if a.args else []
+    if len(parts)>3 or not all(re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,11}',v) for v in parts):
+        p.error('invalid path')
+    for j,part in enumerate(parts):
+        packet[j*12:j*12+len(part)]=part.encode()
+    op|=len(parts)<<8
+struct.pack_into('<I',packet,40,op)
+data=launch(a,packet,'workspace',b'WSP1')
+if a.action=='list':
+    result=[n.rstrip(b'\0').decode() for n, in struct.iter_unpack('<12s',data)]
+elif a.action=='usage':
+    result=dict(zip(['entries','bytes','blocks','free_blocks'],struct.unpack('<4I',data)))
+elif a.action=='read':
+    with open(path,'xb') as f:
+        f.write(data)
+    result=dict(bytes=len(data))
+elif a.action in ('create','open'):
+    result=dict(handle=struct.unpack('<I',data)[0])
+else:
+    result=dict(ok=True)
+print(json.dumps(result))
