@@ -436,6 +436,10 @@ if __name__ == "__main__":
     if not __debug__ or not sys.flags.isolated or not os.getuid():
         sys.exit("Run unprivileged with python -IB")
     os.umask(0o077)
+    sys.path.insert(0, str(HERE))
+    from handoff import export_review, git
+
+    base_commit = git(REPO, "rev-parse", "HEAD").decode().strip()
     app = Path(os.environ["APP"])
     manifest = Path(os.environ["MANIFEST"])
     pin = os.environ["PIN"]
@@ -482,6 +486,29 @@ if __name__ == "__main__":
             )
     assert crate(root / "recheck") == original
     checkout(REPO / "workbench", original)
+    accepted, rejected = [rec for _, rec, _ in results]
+    assert accepted["action"] == "accept" and rejected["action"] == "reject"
+    dest = root / "review.git"
+    candidate = _tree(root / "accept/session/review/output/candidate")
+    assert candidate == change(original, "accept")
+    ref, commit = export_review(REPO, base_commit, dest, accepted, original, candidate)
+    assert git(dest, "for-each-ref", "--format=%(refname)").decode().splitlines() == [
+        ref
+    ]
+    assert git(REPO, "rev-parse", "HEAD").decode().strip() == base_commit
+    checkout(REPO / "workbench", original)
+    (root / "handoff.json").write_text(
+        json.dumps(
+            {
+                "base": base_commit,
+                "ref": ref,
+                "commit": commit,
+                "candidate": accepted["candidate"],
+            },
+            indent=2,
+        )
+    )
+    print("PASS isolated Git review branch", ref, commit, "no rejected ref")
     (root / "result.json").write_text(
         json.dumps([rec for _, rec, _ in results], indent=2)
     )
