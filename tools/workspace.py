@@ -11,7 +11,7 @@ p.add_argument('--bundle',type=Path,default=Path('.'))
 p.add_argument('--disk',type=Path,required=True)
 p.add_argument('--id',type=int,choices=[83,96,97],default=83)
 p.add_argument('--cut',action='store_true')
-actions=['mkdir','create','open','list','remove','usage','read','write']
+actions=['mkdir','create','open','list','remove','usage','read','write','exchange']
 p.add_argument('action',choices=actions)
 p.add_argument('args',nargs='*')
 a=p.parse_args()
@@ -20,8 +20,8 @@ if (a.disk.is_symlink() or not a.disk.is_file() or a.disk.stat().st_size!=16384
     p.error('expected a disposable RAOSWSP1 disk')
 op=actions.index(a.action)+1
 packet=bytearray(1088)
-if a.cut and op!=8:
-    p.error('cut requires write')
+if a.cut and op not in (8,9):
+    p.error('cut requires write or exchange')
 if op in (7,8):
     if len(a.args)!=3:
         p.error('expected HANDLE OFFSET HOST_FILE')
@@ -38,6 +38,10 @@ if op in (7,8):
             p.error('expected 1 to 512 bytes')
         packet[64:64+len(payload)]=payload
     struct.pack_into('<III',packet,44,int(h),int(pos),len(payload))
+elif op==9:
+    if len(a.args)!=2 or not all(x.isdecimal() and 0<int(x)<=0xffffffff for x in a.args):
+        p.error('expected two file handles')
+    struct.pack_into('<II',packet,44,*map(int,a.args))
 elif op==6:
     if a.args:
         p.error('usage takes no path')

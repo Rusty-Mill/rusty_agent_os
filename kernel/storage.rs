@@ -195,6 +195,12 @@ fn recover() -> Option<[Snapshot; AREAS]> {
         if a.seq.abs_diff(b.seq) != 1 {
             return None;
         }
+        // Two intact WSP1 checkpoints must be successive publications.
+        // A single survivor is still usable after an interrupted replacement.
+        #[cfg(workspace)]
+        if a.seq != 0 && b.seq != 0 && a.seq.abs_diff(b.seq) != 1 {
+            return None;
+        }
         states[area as usize - 1] = state;
         // A damaged newer copy could have revoked access. Keep only owner
         // access on degraded mounts. A subsequent commit persists that policy.
@@ -242,7 +248,7 @@ fn save(area: u8, state: Snapshot) -> Option<()> {
         b[3..3 + WORDS].copy_from_slice(&state.words);
         b[127] = crc(&b);
         transfer(pair(area, index) + part, 0x30, &mut b)?;
-        #[cfg(all(storage_cut, not(files)))]
+        #[cfg(all(storage_cut, any(not(files), workspace)))]
         if part == 0 {
             super::serial(b"CUT AFTER DATA\n");
             super::halt()

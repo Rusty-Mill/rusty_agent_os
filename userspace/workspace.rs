@@ -114,6 +114,30 @@ fn request(dir: &mut Directory, id: u8, cmd: u32) -> u32 {
             }
             return n as u32 * 4;
         }
+    } else if cmd == 9 {
+        let mut pair = [0; 2];
+        for (j, index) in pair.iter_mut().enumerate() {
+            let handle = input(11 + j);
+            let Some(i) = dir.rows.iter().position(|r| handle != 0 && r[3] == handle) else {
+                return STALE;
+            };
+            if dir.rows[i][4] as u8 != id {
+                return DENIED;
+            }
+            if dir.rows[i][4] >> 16 == DIR {
+                return BAD;
+            }
+            *index = i;
+        }
+        let [a, b] = pair;
+        if a == b {
+            return BAD;
+        }
+        // Exchange length, block map and CRCs in one directory publication.
+        for (dst, src) in [(a, b), (b, a)] {
+            next.rows[dst][4] = (dir.rows[dst][4] & 65535) | (dir.rows[src][4] & !65535);
+            next.rows[dst][5..].copy_from_slice(&dir.rows[src][5..]);
+        }
     } else if cmd == 6 || cmd == 7 || cmd == 8 {
         return content(dir, id, op);
     } else {
