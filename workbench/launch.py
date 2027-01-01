@@ -94,11 +94,14 @@ def service(root, owner):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state', type=Path, default=Path.home() / '.local/state/raos')
-    parser.add_argument('--claude', type=Path, help='enable explicit Claude dispatch using a trusted absolute CLI path')
+    names = ('claude', 'codex', 'hermes')
+    for name in names:
+        parser.add_argument('--' + name, type=Path, help=f'enable {name} using a trusted absolute CLI path')
     args = parser.parse_args()
     state = args.state
-    if args.claude and not args.claude.is_absolute():
-        parser.error('require an absolute Claude CLI path')
+    providers = {name: getattr(args, name) for name in names if getattr(args, name)}
+    if not all(path.is_absolute() for path in providers.values()):
+        parser.error('require absolute provider CLI paths')
     os.umask(0o077)
     stopping = False
 
@@ -136,9 +139,9 @@ def main():
                     command('create', 'starter')
                 private(initialized)
             controller = Dashboard(DAEMON, root, owner, dashboard, ledger)
-            if args.claude:
-                from claude_dispatch import invoke
-                controller.enable_dispatch(args.claude.resolve(strict=True), invoke)
+            if providers:
+                from dispatch_providers import configured
+                controller.enable_dispatch(configured(providers))
                 cleanup.callback(controller.close)
             code = secrets.token_hex(32)
             with Console(root, owner, code, mux=BIN / 'raos-mux', dashboard=controller) as gateway:

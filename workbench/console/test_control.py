@@ -163,13 +163,86 @@ class DashboardTest(unittest.TestCase):
         dashboard.action(['register', 'Ada'])
         return dashboard, wid, head
 
+    def test_dispatch_routes_only_exact_enabled_pairs(self):
+        d, wid, head = self.workspace()
+        for provider in ('claude', 'codex', 'hermes', 'mcp'):
+            d.action(['external', provider, provider.title()])
+        calls = []
+        def invoke(path, mcp, bridge, session, name, *args):
+            calls.append((path, name))
+        with self.assertRaises(ValueError):
+            d.enable_dispatch({'mcp': (self.binary, invoke)})
+        routes = {'claude': (self.binary, self.fail), 'codex': (self.binary, invoke)}
+        d.enable_dispatch(routes)
+        self.addCleanup(d.close)
+        routes.clear()
+        idle = d.snapshot()['dispatch']
+        self.assertIsNone(idle['provider'])
+        self.assertEqual(idle['providers'], ['claude', 'codex'])
+        idle['providers'].append('hermes')
+        self.assertEqual(d.snapshot()['dispatch']['providers'], ['claude', 'codex'])
+        request = dict(name='Codex', workspace=wid, head=head, task='Edit once')
+        with patch('serve.service', side_effect=AssertionError):
+            for fields in ({}, dict(provider=None), dict(provider='claude'), dict(provider='Codex'),
+                           dict(provider='hermes', name='Hermes'), dict(provider='mcp', name='Mcp')):
+                with self.assertRaises(ValueError, msg=fields):
+                    d.dispatch(dict(request, nonce=d.snapshot()['dispatch']['nonce'], **fields))
+        d.dispatch(dict(request, nonce=d.snapshot()['dispatch']['nonce'], provider='codex'))
+        d._worker.join(3)
+        self.assertEqual(calls, [(self.binary, 'Codex')])
+        self.assertEqual(d.snapshot()['dispatch']['provider'], 'codex')
+        self.assertEqual(d.snapshot()['dispatch']['state'], 'failed')
+
+    def test_provider_history_validates_legacy_and_current_records(self):
+        path = self.state / 'claude-runs.json'
+        path.touch(mode=0o600)
+        old = dict(name='Visitor', workspace='b'*32, run='c'*32)
+        current = dict(old, provider='claude')
+        path.write_text(json.dumps([old], sort_keys=True))
+        self.assertEqual(self.open().snapshot()['provider_runs'], [current])
+        for rows in ([dict(old, provider=None)], [dict(old, provider='mcp')],
+                     [dict(old, provider=[])], [dict(old, extra='x')], [dict(old, run='bad')],
+                     [current, dict(current, provider='codex')],
+                     [dict(old, run=f'{i:032x}') for i in range(21)]):
+            path.write_text(json.dumps(rows, sort_keys=True))
+            with self.assertRaises(ValueError, msg=rows):
+                self.open()
+
+    def test_provider_exception_keeps_verified_receipt_without_retry(self):
+        d, wid, head = self.workspace()
+        d.action(['external', 'codex', 'Visitor'])
+        ids = []
+        def invoke(path, mcp, bridge, session, *args):
+            (session / 'claimed').touch()
+            key = (session / 'key').read_bytes()
+            row, = d._request(key, f'run {wid} {head} 5000')
+            ids.append(row.split()[1])
+            (session / 'accepted').write_text(ids[0] + '\n')
+            raise RuntimeError('provider disconnected')
+        d.enable_dispatch({'codex': (self.binary, invoke)})
+        self.addCleanup(d.close)
+        request = dict(provider='codex', name='Visitor', workspace=wid, head=head, task='Edit once')
+        d.dispatch(dict(request, nonce=d.snapshot()['dispatch']['nonce']))
+        d._worker.join(3)
+        status = d.snapshot()['dispatch']
+        self.assertEqual((status['state'], status['provider']), ('unknown', 'codex'))
+        with self.assertRaises(ValueError):
+            d.dispatch(dict(request, nonce=status['nonce']))
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(self.open().snapshot().get('provider_runs'),
+                         [dict(provider='codex', name='Visitor', workspace=wid, run=ids[0])])
+
     def test_live_binding_before_provider_returns_and_after_restart(self):
         import threading
+        path = self.state / 'claude-runs.json'
+        legacy = [dict(name='Visitor', workspace='b'*32, run=f'{i:032x}') for i in range(20)]
+        path.touch(mode=0o600)
+        path.write_text(json.dumps(legacy, sort_keys=True))
         d, wid, head = self.workspace()
-        d.action(['external', 'claude', 'Visitor'])
+        d.action(['external', 'hermes', 'Visitor'])
         accepted, finish = threading.Event(), threading.Event()
         ids = []
-        def invoke(claude, mcp, bridge, session, name, wid, head, task, stop):
+        def invoke(hermes, mcp, bridge, session, name, wid, head, task, stop):
             (session / 'claimed').touch(mode=0o600)
             key = (session / 'key').read_bytes()
             row, = d._request(key, f'run {wid} {head} 5000')
@@ -181,10 +254,10 @@ class DashboardTest(unittest.TestCase):
             accepted.set()
             finish.wait(6)
             return True
-        d.enable_dispatch(self.binary, invoke)
+        d.enable_dispatch({'hermes': (self.binary, invoke)})
         self.addCleanup(d.close)
         self.addCleanup(finish.set)
-        d.dispatch(dict(name='Visitor', nonce=d.snapshot()['dispatch']['nonce'],
+        d.dispatch(dict(provider='hermes', name='Visitor', nonce=d.snapshot()['dispatch']['nonce'],
                         workspace=wid, head=head, task='private instruction'))
         self.assertTrue(accepted.wait(2))
         for _ in range(60):
@@ -193,38 +266,48 @@ class DashboardTest(unittest.TestCase):
                 break
             time.sleep(.03)
         self.assertEqual(status['state'], 'working')
+        self.assertEqual(status['provider'], 'hermes')
         self.assertEqual(status['run'], ids[0])
         self.assertIn(status['phase'], ('accepted','running','completed'))
         finish.set()
         d._worker.join(5)
         self.assertEqual(d.snapshot()['dispatch']['state'], 'review')
-        d.action(['forget','claude','Visitor'])
+        d.action(['forget','hermes','Visitor'])
+        d.action(['external', 'codex', 'Visitor'])
+        self.assertEqual(d.snapshot()['dispatch']['provider'], 'hermes')
         fresh = self.open().snapshot()
         self.assertNotIn('dispatch', fresh)
-        self.assertEqual(fresh['claude_runs'], [dict(name='Visitor', workspace=wid, run=ids[0])])
+        expected = [dict(provider='hermes', name='Visitor', workspace=wid, run=ids[0]),
+                    *(dict(row, provider='claude') for row in legacy[:19])]
+        self.assertNotIn('claude_runs', fresh)
+        self.assertEqual(fresh['provider_runs'], expected)
+        self.assertEqual(json.loads(path.read_bytes()), expected)
         self.assertNotIn('private instruction', json.dumps(fresh))
         self.assertEqual(len(ids), 1)
 
     def test_dispatch_confirms_terminal_failure_without_trusting_cli(self):
         d, wid, head = self.workspace()
-        d.action(['external', 'claude', 'Visitor'])
+        d.action(['external', 'codex', 'Visitor'])
         rid = 'a' * 32
-        def invoke(claude, mcp, bridge, session, *args):
+        def invoke(codex, mcp, bridge, session, *args):
             (session / 'claimed').touch()
             (session / 'accepted').write_text(rid + '\n')
             return True
-        d.enable_dispatch(self.binary, invoke)
+        d.enable_dispatch({'codex': (self.binary, invoke)})
         request = d._request
         def query(key, command):
             if command == 'status-run ' + rid:
                 return [f'status {rid} timed_out']
             return request(key, command)
         d._request = query
-        d.dispatch(dict(name='Visitor', nonce=d.snapshot()['dispatch']['nonce'],
+        d.dispatch(dict(provider='codex', name='Visitor', nonce=d.snapshot()['dispatch']['nonce'],
                         workspace=wid, head=head, task='Edit once'))
         d._worker.join(2)
         d.close()
         self.assertEqual(d.snapshot()['dispatch']['state'], 'failed')
+        self.assertEqual(d.snapshot()['dispatch']['provider'], 'codex')
+        self.assertEqual(self.open().snapshot()['provider_runs'],
+                         [dict(provider='codex', name='Visitor', workspace=wid, run=rid)])
 
     def test_dispatch_one_shot_and_shutdown(self):
         import threading
@@ -240,10 +323,10 @@ class DashboardTest(unittest.TestCase):
             started.set()
             stop.wait(5)
             return False
-        d.enable_dispatch(self.binary, invoke)
+        d.enable_dispatch({'claude': (self.binary, invoke)})
         self.addCleanup(d.close)
         def payload():
-            return dict(nonce=d.snapshot()['dispatch']['nonce'], name='Visitor', workspace=wid,
+            return dict(provider='claude', nonce=d.snapshot()['dispatch']['nonce'], name='Visitor', workspace=wid,
                         head=head, task='Do one edit')
         old = payload()
         d.action(['forget', 'claude', 'Visitor'])

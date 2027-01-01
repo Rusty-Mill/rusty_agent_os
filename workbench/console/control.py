@@ -11,10 +11,12 @@ import stat
 import tempfile
 from threading import Event, Lock, Thread
 from time import monotonic
+from types import MappingProxyType
 
 import serve
 
 NAME = serve.AGENT
+PROVIDERS = ('claude', 'codex', 'hermes')
 MAX_EXTERNAL = 32
 MAX_PROFILES = 512
 
@@ -118,13 +120,16 @@ class Dashboard:
         self._external = read_registry(self._external_path, [])
         check_profiles(self._names, self._external)
         self._runs_path = state / 'claude-runs.json'
-        runs = self._claude_runs = read_registry(self._runs_path, [])
+        # Keep the exact disk representation for conflict checks until the next append.
+        runs = self._provider_runs = read_registry(self._runs_path, [])
         if (not isinstance(runs, list) or len(runs) > 20 or not all(
-                isinstance(r, dict) and set(r) == {'name', 'workspace', 'run'}
+                isinstance(r, dict) and (set(r) == {'name', 'workspace', 'run'}
+                    or (set(r) == {'name', 'workspace', 'run', 'provider'}
+                        and r['provider'] in PROVIDERS))
                 and valid(NAME, r['name']) and valid(serve.ID, r['workspace'])
                 and valid(serve.ID, r['run']) for r in runs)
                 or len({r['run'] for r in runs}) != len(runs)):
-            raise ValueError('invalid Claude history')
+            raise ValueError('invalid provider history')
         self._lock = Lock()
         self._grants = {}
         self._dispatch = self._worker = None
@@ -182,6 +187,10 @@ class Dashboard:
         with replace_registry(self._external_path, rows):
             self._external = rows
 
+    def _history(self):
+        # The original file held Claude runs only, regardless of today's labels.
+        return [{'provider': 'claude', **row} for row in self._provider_runs]
+
     def snapshot(self):
         with self._lock:
             agents = []
@@ -193,15 +202,24 @@ class Dashboard:
             if self._external:
                 result['external'] = [row.copy() for row in self._external]
             if self._dispatch:
-                result['dispatch'] = self._dispatch.copy()
-            if self._claude_runs:
-                result['claude_runs'] = [r.copy() for r in self._claude_runs]
+                result['dispatch'] = dict(self._dispatch, providers=list(self._providers))
+            if self._provider_runs:
+                result['provider_runs'] = self._history()
             return result
 
-    def enable_dispatch(self, claude, invoke):
-        self._claude, self._invoke = claude, invoke
-        self._dispatch = dict(state='idle', run=None, name=None, workspace=None,
-                              nonce=secrets.token_hex(16))
+    def enable_dispatch(self, providers):
+        routes = dict(providers)
+        if not routes or not all(
+                name in PROVIDERS and isinstance(route, tuple) and len(route) == 2
+                and isinstance(route[0], Path) and callable(route[1])
+                for name, route in routes.items()):
+            raise ValueError('invalid dispatch providers')
+        with self._lock:
+            if self._dispatch or self._stop.is_set():
+                raise ValueError('dispatch already configured or closed')
+            self._providers = MappingProxyType(routes)
+            self._dispatch = dict(state='idle', run=None, name=None, workspace=None,
+                                  provider=None, nonce=secrets.token_hex(16))
 
     def close(self):
         self._stop.set()
@@ -212,13 +230,16 @@ class Dashboard:
         with self._lock:
             state = self._dispatch
             if (not state or self._stop.is_set() or state['state'] in ('working', 'unknown')
-                    or not isinstance(payload, dict) or set(payload) != {'nonce','name','workspace','head','task'}
+                    or not isinstance(payload, dict)
+                    or set(payload) != {'nonce', 'provider', 'name', 'workspace', 'head', 'task'}
                     or not all(isinstance(v, str) for v in payload.values())
                     or payload['nonce'] != state['nonce']):
                 raise ValueError('not available')
             state['nonce'] = secrets.token_hex(16)
             name, wid, head, task = (payload[k] for k in ('name','workspace','head','task'))
-            if (not valid(NAME, name) or dict(name=name, provider='claude') not in self._external
+            provider = payload['provider']
+            if (provider not in self._providers or not valid(NAME, name)
+                    or dict(name=name, provider=provider) not in self._external
                     or not valid(serve.ID, wid) or not valid(serve.ID, head)
                     or not 1 <= len(task) <= 800 or task != task.strip()
                     or re.search(r'[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff]|[a-fA-F0-9]{64}', task)
@@ -232,8 +253,9 @@ class Dashboard:
             key = rows[0].encode('ascii') + b'\n'
             if key == self._owner.lower():
                 raise RuntimeError('grant unavailable')
-            state.update(state='working', phase='waiting', run=None, workspace=wid, name=name)
-            self._worker = Thread(target=self._dispatch_job, args=(key,name,wid,head,task))
+            state.update(state='working', phase='waiting', run=None, workspace=wid, name=name,
+                         provider=provider)
+            self._worker = Thread(target=self._dispatch_job, args=(key, provider, name, wid, head, task))
             try:
                 self._worker.start()
             except Exception:
@@ -269,19 +291,19 @@ class Dashboard:
         with self._lock:
             previous = self._dispatch['run']
             if previous is None:
-                item = dict(name=name, workspace=wid, run=rid)
-                if (any(row['run'] == rid for row in self._claude_runs)
-                        or read_registry(self._runs_path, []) != self._claude_runs):
+                item = dict(provider=self._dispatch['provider'], name=name, workspace=wid, run=rid)
+                if (any(row['run'] == rid for row in self._provider_runs)
+                        or read_registry(self._runs_path, []) != self._provider_runs):
                     raise RuntimeError('history conflict')
-                runs = [item, *self._claude_runs[:19]]
+                runs = [item, *self._history()[:19]]
                 with replace_registry(self._runs_path, runs):
-                    self._claude_runs = runs
+                    self._provider_runs = runs
             elif previous != rid:
                 raise RuntimeError('receipt changed')
             self._dispatch.update(run=rid, phase=match[1])
         return rid, match[1]
 
-    def _dispatch_job(self, key, name, wid, head, task):
+    def _dispatch_job(self, key, provider, name, wid, head, task):
         state, run = 'unknown', None
         try:
             if self._request(key, 'scope') != [f'scope {wid} {head} edit-note']:
@@ -293,14 +315,18 @@ class Dashboard:
                     with os.fdopen(os.open(session / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
                         f.write(data)
                 binary = self._binary.parent
+                executable, invoke = self._providers[provider]
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    provider = pool.submit(self._invoke, self._claude, binary / 'raos-mcp',
-                                           binary / 'dispatch-bridge', session, name, wid, head, task, self._stop)
-                    while not wait([provider], timeout=.25).done:
+                    future = pool.submit(invoke, executable, binary / 'raos-mcp',
+                                         binary / 'dispatch-bridge', session, name, wid, head, task, self._stop)
+                    while not wait([future], timeout=.25).done:
                         observed = self._observe(key, session, name, wid)
                         if observed and observed[1] not in ('accepted', 'running', 'stopping'):
                             break
-                    provider.result()
+                    if future.exception() is not None:
+                        # A bridge receipt can outlive a failed provider process.
+                        self._observe(key, session, name, wid)
+                        return
                 if not (session / 'claimed').exists():
                     state = 'failed'
                 else:
