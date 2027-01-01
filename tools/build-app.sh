@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-out=${1:?usage: sh tools/build-app.sh OUTPUT.elf [primary|issuer|executor|peer|quota|resident|adapter|companion|mail|client|server|provider|consumer|logger|settings|agent|objects|probe|files|fileprobe|restoreprobe|workspace|journal|journal2|dispatch|sum|primes|dispatch-cut|sum-fault|sum-bad]}
+out=${1:?usage: sh tools/build-app.sh OUTPUT.elf [primary|receipt|receipt-cut|issuer|executor|peer|quota|resident|adapter|companion|mail|client|server|provider|consumer|logger|settings|agent|objects|probe|files|fileprobe|restoreprobe|workspace|journal|journal2|dispatch|sum|primes|dispatch-cut|sum-fault|sum-bad]}
 src=userspace/app.rs
 case ${2-primary} in
     primary) set -- ;;
@@ -11,8 +11,9 @@ case ${2-primary} in
     companion) set -- --cfg companion ;;
     sum-bad) src=userspace/agents.rs; set -- --cfg sum --cfg worker_bad -C opt-level=z -C lto=fat -C codegen-units=1 ;;
     sum-fault) src=userspace/agents.rs; set -- --cfg sum --cfg worker_fault -C opt-level=z -C lto=fat -C codegen-units=1 ;;
+    receipt-cut) src=userspace/agents.rs; set -- --cfg receipt --cfg cut -C opt-level=z -C lto=fat -C codegen-units=1 ;;
     dispatch-cut) src=userspace/agents.rs; set -- --cfg dispatch --cfg cut -C opt-level=z -C lto=fat -C codegen-units=1 ;;
-    dispatch|sum|primes) src=userspace/agents.rs; set -- --cfg "$2" -C opt-level=z -C lto=fat -C codegen-units=1 ;;
+    dispatch|sum|primes|receipt) src=userspace/agents.rs; set -- --cfg "$2" -C opt-level=z -C lto=fat -C codegen-units=1 ;;
     journal2) src=userspace/journal.rs; set -- --cfg journal2 ;;
     journal) src=userspace/journal.rs; set -- ;;
     workspace) src=userspace/files.rs; set -- --cfg files --cfg workspace -C opt-level=z -C lto=fat -C codegen-units=1 ;;
