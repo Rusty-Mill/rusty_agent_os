@@ -97,5 +97,10 @@ objcopy -O binary "$work/kernel.elf" "$boot"
 # Fixed 64 virtual sectors of 512 bytes. Never truncate the payload.
 test "$(wc -c < "$boot")" -le 32768
 truncate -s 32768 "$boot"
-xorriso -as mkisofs -quiet -o "$image" -b boot.bin -no-emul-boot \
+set --
+if [ "${RAOS_FIXED_ISO:-0}" = 1 ]; then
+    # Fixed metadata only for offline blueprint builds, never a guest clock.
+    set -- --modification-date=2000010100000000 --set_all_file_dates 2000010100000000
+fi
+xorriso -as mkisofs -quiet "$@" -o "$image" -b boot.bin -no-emul-boot \
     -boot-load-size 64 "$work/cd"
