@@ -70,6 +70,83 @@ def change(original, action):
     }
 
 
+def build_summary(review, new):
+    # Only bounded numeric metadata. Never repeat serial text or browser secrets.
+    text = review["diagnostics"]
+    rows = [s for s in text.splitlines() if s.startswith("test ") and " ... " in s]
+    return {
+        "diff": new in review["diff"],
+        "observed": review["observed"] is True,
+        "vm": [
+            int(v)
+            for v in re.findall(r"^QEMU exit (-?\d{1,3}) ", text, re.MULTILINE)[:3]
+        ],
+        "guest": [
+            int(v)
+            for v in re.findall(
+                r"^guest process status (\d{1,3})$", text, re.MULTILINE
+            )[:3]
+        ],
+        "runner_failed": text.rstrip().endswith("[build runner failed]"),
+        "profiles": text.count("Finished `"),
+        "rows": len(rows),
+        "failed_rows": [i for i, row in enumerate(rows, 1) if "FAILED" in row][:23],
+        "failures": [int(v) for v in re.findall(r"; (\d{1,3}) failed;", text)[:3]],
+        "panic": "panicked" in text,
+        "oom": "Out of memory" in text,
+        "errors": text.count("error:"),
+        "signals": [int(v) for v in re.findall(r"signal: (\d{1,3})\b", text)[:3]],
+        "vm_seconds": [
+            float(v)
+            for v in re.findall(
+                r"^QEMU exit -?\d+ elapsed seconds (\d{1,5}(?:\.\d{1,3})?)$",
+                text,
+                re.MULTILINE,
+            )[:3]
+        ],
+        "markers": [
+            m
+            for m in (
+                "Compiling raosd",
+                "could not compile",
+                "SIGXCPU",
+                "SIGKILL",
+                "SIGILL",
+                "SIGSEGV",
+                "SIGABRT",
+                "rustc",
+                "linking with",
+                "linker",
+                "incomplete job",
+                "TimedOut",
+                "timeout",
+                "No space left",
+                "Cannot allocate memory",
+                "Permission denied",
+                "No such file",
+                "internal compiler error",
+                "Resource temporarily unavailable",
+                "failed to run",
+                "failed to execute",
+                "could not execute",
+                "failed to write",
+                "failed to spawn",
+                "rusty_sandbox build",
+                "rusty_sandbox test",
+            )
+            if m in text
+        ],
+    }
+
+
+def oom_count():
+    return int(
+        dict(
+            line.split() for line in Path("/proc/vmstat").read_text().splitlines()
+        ).get("oom_kill", 0)
+    )
+
+
 def guest_result(text):
     lines = [line for line in text.splitlines() if "test result:" in line]
     if len(lines) != 1 or not re.fullmatch(
@@ -350,6 +427,7 @@ def trial(action, query, key, root, app, assets, launch, original):
         )
         before_build(session, scratch)
         print(action, "recording confirmed; authorizing BuildVM")
+        initial_oom = oom_count()
         send(b"BUILD")
         text = until(b"Ctrl-C", 1050)
         port, code = re.search(
@@ -368,7 +446,16 @@ def trial(action, query, key, root, app, assets, launch, original):
         assert _tree(saved / "output/candidate") == desired and review["files"] == [
             MAIN
         ]
-        assert new in review["diff"] and review["observed"] is True
+        summary = build_summary(review, new)
+        print(
+            "Nested diagnostics",
+            summary,
+            "outer OOM delta",
+            oom_count() - initial_oom,
+            flush=True,
+        )
+        assert summary["diff"]
+        assert summary["observed"]
         guest_result(review["diagnostics"])
         assert _tree(managed) == original
         browser(action, port.decode(), code.decode(), ids, review, folder)

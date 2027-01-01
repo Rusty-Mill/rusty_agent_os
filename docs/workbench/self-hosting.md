@@ -68,3 +68,38 @@ git -C "$PRIVATE_PARENT/new-run/review.git" for-each-ref refs/heads/review/
 This does **not** close MillBoard #2054. A dedicated outer guest and a real
 external agent with separate owner consent and spending authorization remain
 separate gates. No automatic installation, publication or #2055 claim.
+## Dedicated offline Linux guest
+
+Use the same trusted private owner inputs as the 0.8 qualification guide.
+Keep the verified qualification directory with `machine.gz` (from
+`tests/qualification/pack.py`), built with the matching launcher and trusted
+pins. Set `IMAGES` to its absolute path. As for the base image, trust and
+protect the whole build environment: use a dedicated Playwright venv matching
+the base Python ABI, an isolated `FONT_DIR` containing the selected fonts,
+`CHROME` in its complete distribution and `CHROME_LIB` for its dependencies.
+Only package trusted, redistributable-for-local-use tools. `ldd` is not safe
+for untrusted executables. No browser profile, login or live model is needed.
+
+```sh
+set -eu
+umask 077
+root=$(git rev-parse --show-toplevel)
+(cd "$IMAGES" && "$VENV/bin/python" -IB "$root/tests/self_host/outer.py" tools)
+bash tests/self_host/outer.sh "$PRIVATE_PARENT/guest09" "$IMAGES"
+```
+
+Generate the browser image once in a fresh image directory; reuse only
+unchanged private inputs. Start with at least 7 GiB available RAM and 5 GiB
+free disk; serialize with other VM work. The outer guest uses 5632 MiB,
+software emulation by default and no NIC. For a Linux machine already
+authorized for hardware virtualization, append `--kvm` to the `outer.sh`
+command. Only the outer test machine uses KVM. There is no automatic
+fallback. The nested BuildVM stays on TCG with the original sandbox and
+limits. Double software emulation can exhaust the compiler's 240 CPU seconds
+before any tests run (signal 24 on x86-64 Linux). Do not raise that limit
+or run the candidate on the host. Check the serial log and command status, not
+QEMU shutdown alone. The guest reconstructs a private baseline from the exact
+Git tree, **not** the original commit history. Its browser, Git handoff and
+both nested builds run inside the guest. The private review ref and images
+disappear at shutdown. Keep `guest.log` and `source.tree` for the control
+record; neither is remote attestation. A live agent remains out of scope.
