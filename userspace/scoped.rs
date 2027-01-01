@@ -43,7 +43,13 @@ fn authorize(n: u32, maximum: u32, units: &mut u32) -> u32 {
 
 #[cfg(not(quota))]
 fn run(seed: u64) -> u8 {
-    let service = if cfg!(peer) { *b"FED1" } else { *b"SUM1" };
+    let service = if cfg!(member) {
+        *b"POOL"
+    } else if cfg!(peer) {
+        *b"FED1"
+    } else {
+        *b"SUM1"
+    };
     let endpoint = trap((6 << 60) | u64::from(u32::from_be_bytes(service)));
     if endpoint >> 16 != 1 {
         return 243;
