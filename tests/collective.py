@@ -42,6 +42,10 @@ with session('siblings') as call:
     check(call(96,2)==3 and call(97,1)==241 and call(83,0)==0,
           'client replacement cannot reset the shared budget')
 
+with session('indirect') as call:
+    check(call(83,0x16)==200 and call(96,0x24)==200 and call(83,0x32)==242 and call(97,2)==3,
+          'root cannot retire a grandchild directly')
+
 with session('revoke') as call:
     check(call(83,0x16)==200 and call(96,0x24)==200 and call(97,2)==3 and
           call(97,0x31)==242 and call(83,0x31)==200,'only a parent can retire its branch')
@@ -52,3 +56,11 @@ trace=(out/'chain/collective.trace').read_bytes()
 words=[int(w,16) for w in re.findall(rb'v=81 .*cpl=3 .*SP=001b:0000000000022... .*\nRAX=([0-9a-f]{16})',trace)]
 check({(w>>40)&255 for w in words if w>>60==9}=={83,96,97},
       'protected provider replies to three distinct caller identities')
+check(len({(w>>32)&255 for w in words if w>>60==9 and (w>>40)&255==97})>=3,
+      'provider trace distinguishes successive generations of the same grandchild')
+
+lost=out/'lost'
+lost.mkdir()
+with machine(bundle,lost,'collective-drop',service=b'POOL',client='member-drop') as call:
+    check(call(83,0x16)==200 and call(96,4)==249 and call(83,0)==6 and call(96,0)==2,
+          'timing out after the provider debits the request does not refund either balance')

@@ -1,11 +1,13 @@
 #!/bin/sh
 set -eu
-out=${1:?usage: sh tools/build-app.sh OUTPUT.elf [primary|collective|member|receipt-early|receipt|receipt-cut|issuer|executor|peer|quota|resident|adapter|companion|mail|client|server|provider|consumer|logger|settings|agent|objects|probe|files|fileprobe|restoreprobe|workspace|journal|journal2|dispatch|sum|primes|dispatch-cut|sum-fault|sum-bad]}
+out=${1:?usage: sh tools/build-app.sh OUTPUT.elf [primary|collective-drop|collective|member|member-drop|receipt-early|receipt|receipt-cut|issuer|executor|peer|quota|resident|adapter|companion|mail|client|server|provider|consumer|logger|settings|agent|objects|probe|files|fileprobe|restoreprobe|workspace|journal|journal2|dispatch|sum|primes|dispatch-cut|sum-fault|sum-bad]}
 src=userspace/app.rs
 case ${2-primary} in
     primary) set -- ;;
     issuer|executor) src=userspace/federation.rs; set -- --cfg "$2" ;;
+    collective-drop) src=userspace/collective.rs; set -- --cfg drop_reply ;;
     collective) src=userspace/collective.rs; set -- ;;
+    member-drop) src=userspace/scoped.rs; set -- --cfg member --cfg drop_reply ;;
     member) src=userspace/scoped.rs; set -- --cfg member ;;
     peer) src=userspace/scoped.rs; set -- --cfg peer ;;
     quota|resident|adapter) src=userspace/scoped.rs; set -- --cfg "$2" ;;

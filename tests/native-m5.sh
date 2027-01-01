@@ -8,7 +8,7 @@ case $out in /*) ;; *) out=./$out ;; esac
 mkdir -- "$out"
 out=$(cd "$out" && pwd -P)
 mkdir "$out/logs"
-for role in collective member; do
+for role in collective collective-drop member member-drop; do
     sh tools/build-app.sh "$out/$role.elf" "$role"
 done
 sh tools/build-kernel.sh "$out/directory.iso" m1-directory

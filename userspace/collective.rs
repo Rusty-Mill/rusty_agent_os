@@ -96,10 +96,18 @@ extern "C" fn start() -> ! {
     };
     loop {
         let msg = trap(10 << 60);
+        // A provider cannot sleep while an unanswered call is outstanding.
+        if cfg!(drop_reply) && msg == 0x300 {
+            continue;
+        }
         if msg >> 60 != 7 {
             panic!()
         }
         let result = pool.request((msg >> 40) as u8, msg as u32);
+        // Test-only lost reply after successful computation and charging.
+        if cfg!(drop_reply) && msg as u32 == 4 && result == 10 {
+            continue;
+        }
         let route = msg & 0xff_ffff_00000000;
         if !matches!(trap((9 << 60) | route | u64::from(result)), 0x320 | 0x300) {
             panic!()
