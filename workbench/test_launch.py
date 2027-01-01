@@ -95,6 +95,7 @@ class Console(gateway.Console):
                 self.fail('launcher exited before ready')
         match = re.fullmatch(rb'Open http://127\.0\.0\.1:(\d+)/\r?\nBrowser code: ([a-f0-9]{64})\r?\n', output)
         self.assertIsNotNone(match)
+        self.port = int(match[1])
         conn = http.client.HTTPConnection('127.0.0.1', int(match[1]), timeout=5)
         try:
             conn.request('GET', '/api/workspaces', headers={'Authorization': 'Bearer ' + match[2].decode()})
@@ -197,6 +198,43 @@ class Console(gateway.Console):
         self.assertEqual(row, again)
         self.assertTrue(code != new)
         self.assertEqual(note.read_bytes(), b'keep me')
+        self.stop(proc, signal.SIGTERM)
+
+
+@unittest.skipUnless(os.environ.get('RAOS_INSTALLED'), 'needs trusted full runtime prefix')
+class InstalledRegistration(unittest.TestCase):
+    setUp = Launch.setUp
+    spawn = Launch.spawn
+    reap = staticmethod(Launch.reap)
+    start = Launch.start
+    stop = Launch.stop
+
+    def request(self, code, suffix='', expected=200):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('POST' if suffix else 'GET', '/api/dashboard' + suffix, headers={
+                'Authorization': 'Bearer ' + code.decode(), 'Origin': f'http://127.0.0.1:{self.port}'})
+            response = conn.getresponse()
+            self.assertEqual(response.status, expected)
+            return json.load(response)
+        finally:
+            conn.close()
+
+    def test_external_names_survive_without_authority(self):
+        self.launch = Path(os.environ['RAOS_INSTALLED']) / 'bin/workbench'
+        proc, row, code = self.start()
+        self.request(code, '/external/mcp/Visitor')
+        self.request(code, '/grant/Visitor/' + row['id'], 409)
+        self.stop(proc, signal.SIGTERM)
+        proc, current, fresh = self.start()
+        self.assertEqual(current, row)
+        self.request(code, expected=401)
+        result = self.request(fresh)
+        self.assertEqual(result['external'], [{'name': 'Visitor', 'provider': 'mcp'}])
+        self.assertEqual(result['agents'], [])
+        self.assertEqual(result['recent'], [])
+        self.request(fresh, '/forget/mcp/Visitor')
+        self.assertFalse(self.request(fresh).get('external'))
         self.stop(proc, signal.SIGTERM)
 
 

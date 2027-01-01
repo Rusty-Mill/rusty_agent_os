@@ -61,6 +61,22 @@ class DashboardAPI(unittest.TestCase):
             self.dashboard.action.assert_called_once_with(path[1:].split('/'))
             self.dashboard.action.reset_mock()
 
+    def test_external_routes(self):
+        for verb in ('external', 'forget'):
+            prefix = '/' + verb + '/'
+            for suffix in ('Claude/A', 'other/A', 'mcp/a%20b', 'codex/1', 'hermes/A/',
+                           'mcp/A?x', 'mcp/' + 'A'*25):
+                self.assertEqual(self.send(prefix + suffix)[0], 405)
+            path = prefix + 'mcp/A'
+            self.assertEqual(self.send(path, auth=False)[0], 401)
+            self.assertEqual(self.send(path, origin=False)[0], 403)
+            self.assertEqual(self.send(path, body=b'{}')[0], 400)
+            self.dashboard.action.assert_not_called()
+            for provider in ('claude', 'codex', 'hermes', 'mcp'):
+                self.assertEqual(self.send(prefix + provider + '/Ada_1')[0], 200)
+                self.dashboard.action.assert_called_once_with([verb, provider, 'Ada_1'])
+                self.dashboard.action.reset_mock()
+
     def test_no_error_detail_or_replay(self):
         for fault, status in [(ValueError, 409), (RuntimeError, 503)]:
             self.dashboard.action.side_effect = fault('private')

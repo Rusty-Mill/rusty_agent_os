@@ -1,4 +1,5 @@
 """Dashboard acceptance. Set RAOSD and ATTEST_CLI to trusted absolute binaries."""
+import json
 import os
 from pathlib import Path
 import secrets
@@ -53,6 +54,99 @@ class DashboardTest(unittest.TestCase):
         path.symlink_to(self.root / 'missing')
         with self.assertRaises((ValueError, OSError)):
             self.open()
+
+    def test_external_labels_are_private_persistent_and_inert(self):
+        d = self.open()
+        profile = dict(provider='claude', name='Reader_1')
+        wid = 'a'*32
+        with patch('serve.service', side_effect=AssertionError):
+            self.assertEqual(d.action(['external', 'claude', 'Reader_1']), {'ok': True})
+            self.assertEqual(d.snapshot()['agents'], [])
+            self.assertEqual(d.snapshot()['external'], [profile])
+            path, = self.state.iterdir()
+            self.assertNotEqual(path.name, 'profiles.json')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(path.read_bytes()), [profile])
+            d = self.open()
+            self.assertEqual(d.snapshot()['external'], [profile])
+            for args in (['grant', 'Reader_1', wid], ['run', 'Reader_1', wid, wid],
+                         ['forget', 'codex', 'Reader_1'], ['forget', 'claude', 'reader_1']):
+                with self.assertRaises(ValueError):
+                    d.action(args)
+            self.assertEqual(d.action(['forget', 'claude', 'Reader_1']), {'ok': True})
+            self.assertEqual(self.open().snapshot().get('external', []), [])
+
+    def test_legacy_case_variants_remain_distinct_on_upgrade(self):
+        path = self.state / 'profiles.json'
+        path.write_bytes(b'{"names": ["Ada", "ada"], "recent": []}')
+        path.chmod(0o600)
+        d = self.open()
+        for args in (['register', 'ADA'], ['external', 'mcp', 'ADA']):
+            with self.assertRaises(ValueError):
+                d.action(args)
+        d.action(['external', 'mcp', 'Peer'])
+        self.assertEqual([x['name'] for x in self.open().snapshot()['agents']], ['Ada', 'ada'])
+        path.write_bytes(b'{"names": ["Ada", "Ada"], "recent": []}')
+        with self.assertRaises(ValueError):
+            self.open()
+
+    def test_external_registry_limits_and_namespace(self):
+        d = self.open()
+        d.action(['register', 'Ada'])
+        for args in (['register', 'ada'], ['external', 'mcp', 'ADA'],
+                     ['external', 'MCP', 'A'], ['external', 'custom', 'A'],
+                     ['external', 'mcp', '1'], ['external', 'mcp', 'A', 'extra']):
+            with self.assertRaises(ValueError, msg=args):
+                d.action(args)
+        for i in range(32):
+            d.action(['external', 'hermes', f'Agent{i}'])
+        d = self.open()
+        for args in (['register', 'AGENT0'], ['external', 'mcp', 'Extra']):
+            with self.assertRaises(ValueError):
+                d.action(args)
+        d.action(['forget', 'hermes', 'Agent1'])
+        with self.assertRaises(ValueError):
+            d.action(['external', 'codex', 'agent0'])
+        d.action(['register', 'agent1'])
+        d.action(['external', 'codex', 'Extra'])
+        self.assertEqual(len(self.open().snapshot()['external']), 32)
+
+    def test_invalid_external_file_refused(self):
+        self.open().action(['register', 'Ada'])
+        path = self.state / 'external.json'
+        path.touch(mode=0o600)
+        row = dict(name='A', provider='mcp')
+        for data in ({}, [None], [dict(row, provider='Mcp')], [dict(row, name='ada')],
+                     [dict(row, name='a/b')], [dict(row, command='extra')],
+                     [row, dict(row, name='a')], [dict(row, name=f'A{i}') for i in range(33)]):
+            path.write_text(json.dumps(data, sort_keys=True))
+            with self.assertRaises(ValueError, msg=data):
+                self.open()
+        path.write_text('[]')
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.open()
+        path.unlink()
+        path.symlink_to(self.root / 'missing')
+        with self.assertRaises((ValueError, OSError)):
+            self.open()
+
+    def test_failed_external_updates_keep_local_grant_revocable(self):
+        d, wid, _ = self.workspace()
+        d.action(['grant', 'Ada', wid])
+        d.action(['external', 'mcp', 'Peer'])
+        with patch('control.os.replace', side_effect=OSError), self.assertRaises(OSError):
+            d.action(['forget', 'mcp', 'Peer'])
+        expected = [dict(name='Peer', provider='mcp')]
+        self.assertEqual(d.snapshot()['external'], expected)
+        self.assertEqual(self.open().snapshot()['external'], expected)
+        self.assertEqual(len(list(self.state.iterdir())), 2)
+        path = self.state / 'external.json'
+        path.write_text('{}')
+        with self.assertRaises(ValueError):
+            d.action(['external', 'codex', 'New'])
+        self.assertEqual(path.read_text(), '{}')
+        self.assertEqual(d.action(['revoke', 'Ada', wid]), {'ok': True})
 
     def workspace(self):
         approved = self.root / 'approved'

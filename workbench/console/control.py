@@ -1,4 +1,5 @@
 """Single-owner dashboard. Persist labels and run bindings, never capabilities."""
+from contextlib import contextmanager
 import json
 import os
 from math import ceil
@@ -11,7 +12,8 @@ from time import monotonic
 
 import serve
 
-NAME = r'[A-Za-z][A-Za-z0-9_-]{0,23}'
+NAME = serve.AGENT
+MAX_EXTERNAL = 32
 MAX_PROFILES = 512
 
 
@@ -19,15 +21,15 @@ def valid(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value)
 
 
-def encode(names, recent):
-    return json.dumps(dict(names=names, recent=recent), sort_keys=True).encode('ascii')
+def encode(data):
+    return json.dumps(data, sort_keys=True).encode('ascii')
 
 
-def load(path):
+def read_registry(path, default):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return [], []
+        return default
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(fd)
         if (info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != os.geteuid()
@@ -35,18 +37,58 @@ def load(path):
             raise ValueError('unsafe dashboard file')
         raw = stream.read(32769)
     data = json.loads(raw)
-    if not isinstance(data, dict):
+    if encode(data) != raw:
+        raise ValueError('invalid dashboard')
+    return data
+
+
+def load(path):
+    data = read_registry(path, dict(names=[], recent=[]))
+    if not isinstance(data, dict) or set(data) != {'names', 'recent'}:
         raise ValueError('invalid dashboard')
     names, recent = data.get('names'), data.get('recent')
     if (not isinstance(names, list) or len(names) > MAX_PROFILES
-            or not all(valid(NAME, n) for n in names) or len(set(names)) != len(names)
+            or not all(valid(NAME, n) for n in names)
             or not isinstance(recent, list) or len(recent) > 20
             or not all(isinstance(r, dict) and set(r) == {'name', 'workspace', 'run'}
                        and r['name'] in names and valid(serve.ID, r['workspace'])
                        and valid(serve.ID, r['run']) for r in recent)
-            or len({r['run'] for r in recent}) != len(recent) or encode(names, recent) != raw):
+            or len({r['run'] for r in recent}) != len(recent)):
         raise ValueError('invalid dashboard')
     return names, recent
+
+
+def check_profiles(names, external):
+    if (not isinstance(external, list) or len(external) > MAX_EXTERNAL
+            or not all(isinstance(row, dict) and set(row) == {'name', 'provider'}
+                       and valid(NAME, row['name']) and valid(serve.PROVIDER, row['provider'])
+                       for row in external)):
+        raise ValueError('invalid external profiles')
+    # 0.6 allowed case variants locally. Never merge those identities.
+    local = {name.lower() for name in names}
+    targets = {row['name'].lower() for row in external}
+    if len(set(names)) != len(names) or len(targets) != len(external) or local & targets:
+        raise ValueError('duplicate profile')
+
+
+@contextmanager
+def replace_registry(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(encode(data))
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            # Publish in memory even if syncing the directory later fails.
+            yield
+            fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 class Conflict(ValueError):
@@ -70,6 +112,9 @@ class Dashboard:
         self._ledger = ledger
         self._path = state / 'profiles.json'
         self._names, self._recent = load(self._path)
+        self._external_path = state / 'external.json'
+        self._external = read_registry(self._external_path, [])
+        check_profiles(self._names, self._external)
         self._lock = Lock()
         self._grants = {}
         self._evidence = dict(state='error', records=0)
@@ -102,22 +147,24 @@ class Dashboard:
             raise RuntimeError('evidence unavailable') from None
 
     def _save(self, names, recent):
-        directory = self._path.parent
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
-            tmp = Path(stream.name)
-            try:
-                stream.write(encode(names, recent))
-                stream.flush()
-                os.fsync(stream.fileno())
-                os.replace(tmp, self._path)
-                self._names, self._recent = names, recent
-                fd = os.open(directory, os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            finally:
-                tmp.unlink(missing_ok=True)
+        with replace_registry(self._path, dict(names=names, recent=recent)):
+            self._names, self._recent = names, recent
+
+    def _check_update(self, names, external):
+        if read_registry(self._external_path, []) != self._external:
+            raise ValueError('external registry changed')
+        check_profiles(names, external)
+
+    def _edit_external(self, verb, provider, name):
+        rows = self._external.copy()
+        profile = dict(name=name, provider=provider)
+        if verb == 'external':
+            rows.append(profile)
+        else:
+            rows.remove(profile)
+        self._check_update(self._names, rows)
+        with replace_registry(self._external_path, rows):
+            self._external = rows
 
     def snapshot(self):
         with self._lock:
@@ -125,8 +172,11 @@ class Dashboard:
             for name in self._names:
                 wid, _, seconds = self._grant(name)
                 agents.append(dict(name=name, workspace=wid, seconds=seconds))
-            return dict(enabled=True, agents=agents, recent=[r.copy() for r in self._recent],
-                        evidence=self._evidence.copy())
+            result = dict(enabled=True, agents=agents, recent=[r.copy() for r in self._recent],
+                          evidence=self._evidence.copy())
+            if self._external:
+                result['external'] = [row.copy() for row in self._external]
+            return result
 
     def _grant(self, name):
         if name in self._grants:
@@ -212,9 +262,14 @@ class Dashboard:
         with self._lock:
             match parts:
                 case ['register', name] if valid(NAME, name):
-                    if name in self._names or len(self._names) >= MAX_PROFILES:
+                    if (len(self._names) >= MAX_PROFILES or
+                            name.lower() in {old.lower() for old in self._names}):
                         raise ValueError('invalid profile')
-                    self._save([*self._names, name], self._recent)
+                    names = [*self._names, name]
+                    self._check_update(names, self._external)
+                    self._save(names, self._recent)
+                case ['external' | 'forget' as verb, provider, name]:
+                    self._edit_external(verb, provider, name)
                 case ['grant', name, wid] if name in self._names and valid(serve.ID, wid):
                     self._issue(name, wid)
                 case ['revoke', name, wid] if self._grant(name)[0] == wid:

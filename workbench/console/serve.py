@@ -23,8 +23,9 @@ LOOPBACK = '127.0.0.1'
 ID = r'[a-f0-9]{32}'
 LABEL = r'[a-zA-Z0-9_-]{1,32}'
 AGENT = r'[A-Za-z][A-Za-z0-9_-]{0,23}'
+PROVIDER = r'(?:claude|codex|hermes|mcp)'
 DASHBOARD = re.compile(rf'/api/dashboard/(register/{AGENT}|(?:grant|revoke)/{AGENT}/{ID}|'
-                       rf'run/{AGENT}/{ID}/{ID}|sync/{ID})')
+                       rf'(?:external|forget)/{PROVIDER}/{AGENT}|run/{AGENT}/{ID}/{ID}|sync/{ID})')
 CURSOR = r'0|[1-9][0-9]{0,19}'
 MAX_SEQ = (1 << 64) - 1
 MAX_REPLY = 70 * 1024
