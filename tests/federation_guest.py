@@ -12,10 +12,10 @@ from runtime import command,hold_volume
 
 
 @contextmanager
-def machine(bundle,out,role):
+def machine(bundle,out,role,*,service=b'FED1',client='peer'):
     manifest=out/(role+'.directory')
     trace=out/(role+'.trace')
-    manifest.write_bytes(b'LIV1'+bytes([41,8,0,0])+b'FED1'+b''.join(
+    manifest.write_bytes(b'LIV1'+bytes([41,8,0,0])+service+b''.join(
         bytes([i,8,mask,0])+bytes(4) for i,mask in ((83,1),(96,1),(97,1))))
     cmd=['qemu-system-x86_64','-machine','pc,accel=tcg','-m','128M','-smp','1',
          '-nodefaults','-no-user-config','-no-reboot','-display','none','-monitor','none',
@@ -23,7 +23,7 @@ def machine(bundle,out,role):
          '-drive',f'file={path(bundle/"directory.iso")},format=raw,media=cdrom,if=ide,readonly=on',
          '-fw_cfg','name=opt/raos/profile,string=Launch',
          '-fw_cfg',f'name=opt/raos/directory,file={path(manifest)}']
-    for i,role in enumerate((role,'peer','peer','peer')):
+    for i,role in enumerate((role,client,client,client)):
         cmd+=['-fw_cfg',f'name=opt/raos/app{i},file={path(bundle/(role+".elf"))}']
     with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0) as proc:
         def control(op,identity,value):
