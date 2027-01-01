@@ -5,6 +5,8 @@ The kernel protects resources. Userspace understands agents.
 
 **[Workbench 0.6 quick start](docs/workbench/desktop.md).** Launch the local owner dashboard, register a built-in agent profile, and review a managed edit.
 
+[Workbench 0.8 offline qualification and release checklist](docs/workbench/qualification.md) · `bash tests/qualification/run.sh "$PRIVATE_PARENT/q08"` after provisioning the pinned inputs.
+
 **Workbench bootstrap.** The Linux service has an owner-only management CLI.
 Owners can import managed copies, checkpoint, compare, branch, restore and
 promote revisions without Git. The [offline Linux package](docs/workbench/package.md)

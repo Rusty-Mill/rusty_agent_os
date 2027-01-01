@@ -1,0 +1,30 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/usr/bin:/bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+set -e
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o size=2560m,nosuid,nodev tmpfs /tmp
+chmod 1777 /tmp
+mkdir /tmp/owner
+chown 1000:1000 /tmp/owner
+chmod 700 /tmp/owner
+chmod -R a+rX /opt
+chmod 755 /usr/lib64 /usr/bin /usr /opt/bin/qemu-real /usr/bin/cpio /usr/bin/setpriv
+chmod 644 /usr/lib64/*.so* /usr/lib64/*.o
+chmod 755 /usr/lib64/ld-linux-x86-64.so.2
+ip link set lo up
+export RUSTUP_HOME=/opt/rustup
+export PATH=/opt/bin:$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin:/usr/bin:/bin
+export HOME=/tmp/owner TMPDIR=/tmp/owner
+cd /tmp/owner
+umask 077
+ulimit -c 0
+status=0
+/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --bounding-set=-all --no-new-privs python3 -ISBu /opt/qualify.py </dev/null || status=$?
+echo QUALIFICATION_EXIT=$status
+poweroff -f
