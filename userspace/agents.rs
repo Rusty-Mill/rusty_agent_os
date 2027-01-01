@@ -4,6 +4,14 @@
 mod directory_call;
 use directory_call::{trap, VERSION};
 
+fn calculate(role: u32, n: u32) -> u32 {
+    if role == 1 {
+        (1..=n).sum()
+    } else {
+        (2..=n).filter(|&v| (2..v).all(|d| v % d != 0)).count() as u32
+    }
+}
+
 #[cfg(not(dispatch))]
 fn run(_: u16) -> u8 {
     let kind = if cfg!(sum) { 1u32 } else { 2 };
@@ -22,10 +30,7 @@ fn run(_: u16) -> u8 {
             if cfg!(worker_fault) {
                 panic!()
             }
-            #[cfg(sum)]
-            let value = (1..=n).sum::<u32>();
-            #[cfg(primes)]
-            let value = (2..=n).filter(|&v| (2..v).all(|d| v % d != 0)).count() as u32;
+            let value = calculate(kind, n);
             let value = if cfg!(worker_bad) { 65535 } else { value };
             0xd3000000 | (input & 0xff00) << 8 | value
         };
@@ -133,6 +138,54 @@ mod queue {
     fn kind(spec: u8) -> u8 {
         1 + ((spec >> 6) & 1)
     }
+    // Read-only verification of the selected result and its dependency chain.
+    // Only strictly earlier predecessors are legal, so at most eight visits.
+    fn replay(rows: &Records, task: u8) -> u8 {
+        let mut id = task;
+        let mut before = 9;
+        loop {
+            let r = rows[usize::from(id - 1)];
+            if r[0] == 0 && id == task {
+                return MISSING;
+            }
+            let n = r[0] & 63;
+            let parent = (r[1] >> 3) & 7;
+            let attempts = r[2] & 3;
+            let order = (r[2] >> 2) & 15;
+            let cond = r[2] >> 6;
+            let piped = r[0] & 128 != 0;
+            if n == 0
+                || r[1] & 135 != 3
+                || attempts == 0
+                || order == 0
+                || order >= before
+                || parent >= id
+                || cond == 3
+                || (!piped && cond != 0)
+            {
+                return INVALID;
+            }
+            let mut history = 1u32;
+            for attempt in 1..=attempts {
+                history = (history << 6) | 16 | if attempt == attempts { 3 } else { 1 };
+            }
+            if history != u32::from_le_bytes([r[5], r[6], r[7], 0])
+                || super::calculate(u32::from(kind(r[0])), u32::from(n))
+                    != u32::from(u16::from_le_bytes([r[3], r[4]]))
+            {
+                return INVALID;
+            }
+            if parent == 0 {
+                return if piped { INVALID } else { task };
+            }
+            let prev = rows[usize::from(parent - 1)];
+            if piped && (prev[3] != n || prev[4] != 0 || (cond != 0 && n & 1 != cond - 1)) {
+                return INVALID;
+            }
+            before = order;
+            id = parent;
+        }
+    }
     pub fn run(command: u16) -> u8 {
         let seed = command as u8;
         let Some(file) = find(*b"FILE") else {
@@ -143,6 +196,12 @@ mod queue {
             file,
             handle: 0,
         };
+        if (304..312).contains(&command) {
+            return match client.load(false) {
+                Some(rows) => replay(&rows, (seed & 7) + 1),
+                None => IO,
+            };
+        }
         if command >= 256 {
             let source = seed & 7;
             if source == 0 || seed >= 48 {

@@ -161,11 +161,16 @@ cli('next',error='nothing queued')
 check(cli('show',1)==dict(task=1,agent='sum',input=13,state='interrupted',attempts=1,result=None,
                           history=['queued','running'],priority='normal',paused=False,after=None,order=None) and disk.read_bytes()==interrupted,
       'no automatic retry or uncommitted result after reboot')
+cli('replay',1,error='invalid transition')
+check(disk.read_bytes()==interrupted,'replay does not reissue an uncertain execution')
 cli('retry',1)
 cli('next')
 row=cli('show',1)
 check(row['result']==91 and row['history']==['queued','running','queued','running','done']
       and row['attempts']==2,'explicit retry completes once and retains both attempts')
+settled_retry=disk.read_bytes()
+check(cli('replay',1)==dict(mode='recorded',execution=row) and disk.read_bytes()==settled_retry,
+      'verified replay preserves both attempts after explicit recovery')
 cli('submit','primes',40)
 interrupt('cancel')
 cli('cancel',2)
