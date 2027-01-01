@@ -7,6 +7,31 @@ const id = 'a'.repeat(32), head = 'b'.repeat(32), run = 'c'.repeat(32);
 const workspace = {id, head, source: 'starter'};
 const agent = {name: 'Scout', workspace: id, seconds: 35};
 
+test('external brief pins the selected revision without a grant or submission', async () => {
+  const {panel, ui, calls, replies} = setup();
+  replies.push(snapshot, snapshot);
+  await panel.refresh(workspace);
+  ui('task').value = 'Run the bounded edit and summarize it.';
+  ui('prepare').click();
+  const text = ui('brief').value;
+  assert.ok(text.includes(id) && text.includes(head) && text.includes(ui('task').value));
+  assert.equal(calls.length, 1);
+  await panel.refresh({...workspace, head: run});
+  assert.equal(ui('brief').value, '');
+  assert.equal(ui('task').value, '');
+  ui('task').value = 'another task';
+  ui('prepare').click();
+  panel.lock();
+  assert.equal(ui('brief').value + ui('task').value, '');
+});
+
+test('reject empty, oversized, control text, key-shaped strings and missing workspace', () => {
+  for (const task of ['', '  ', 'a'.repeat(801), 'x\x00', 'secret: '+id+id]) {
+    assert.equal(dashboard.makeBrief(workspace, task), '');
+  }
+  assert.equal(dashboard.makeBrief(null, 'edit'), '');
+});
+
 test('only allow a bounded run against the granted workspace and exact head', () => {
   const path = dashboard.actionPath;
   assert.equal(path('run', agent, workspace), `/api/dashboard/run/Scout/${id}/${head}`);

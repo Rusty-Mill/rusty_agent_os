@@ -136,3 +136,5 @@ label[for=workspaces] {margin-right: .65rem; color: var(--muted)}
   .graph button {max-width: 100%}
   #review-details pre {white-space: pre-wrap; overflow-wrap: anywhere}
 }
+#dashboard-external {padding:var(--pad); border-top:1px solid #354853}
+#dashboard-external textarea {width:100%;box-sizing:border-box;margin:.75rem 0;padding:.7rem;resize:vertical;background:#0f191f;color:inherit;font:inherit;border:1px solid #547482;border-radius:.4rem}

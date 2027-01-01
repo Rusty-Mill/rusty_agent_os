@@ -58,6 +58,14 @@
           <p>Manual export for the selected workspace. Verification covers the local ledger, not unsynced events.</p>
         </section>
       </div>
+      <details id="dashboard-external">
+        <summary>External agent · Prepare a task brief</summary>
+        <p>Local draft only. Use a separately authorized MCP agent. Never include secrets or private files.</p>
+        <textarea id="dashboard-task" aria-label="Task for external agent" rows="3" maxlength="800" autocomplete="off" spellcheck="false" placeholder="Describe one task for the selected workspace"></textarea>
+        <button id="dashboard-prepare" type="button">Prepare brief</button>
+        <p id="dashboard-hint" role="status"></p>
+        <textarea id="dashboard-brief" hidden readonly rows="7" aria-label="Task brief for manual handoff" autocomplete="off"></textarea>
+      </details>
       <div class="dashboard-row dashboard-footer">
         <p id="dashboard-status" role="status"></p>
         <button id="dashboard-refresh" type="button">Refresh dashboard</button>
