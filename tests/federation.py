@@ -84,7 +84,7 @@ with machine('issuer') as origin, machine('executor') as target:
         frame=origin(83,job)
         check(frame==job and target(97,frame)==242 and target(83,0x25)==240,
               'same peer has a bounded route; unknown principal and excessive operand refused')
-        check(target(83,0x61)==242 and target(96,0)==0,
+        check(target(83,1)==242 and target(96,0)==0,
               'peer cannot advance provider clock and refusals do not consume effects')
         answer=target(83,send(frame))
         check(answer==receipt and target(96,0)==1,'destination charges one execution before reply loss')
