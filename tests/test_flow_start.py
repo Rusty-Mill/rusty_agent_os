@@ -16,7 +16,7 @@ class Start(unittest.TestCase):
         spec.loader.exec_module(start)
         for answer in ('', 'yes\n', 'BUILD\n'):
             with self.subTest(answer=answer), tempfile.TemporaryDirectory() as tmp:
-                args = MagicMock(session=Path(tmp), ttl=90, allow=['src/main.rs'])
+                args = MagicMock(session=Path(tmp), coding=None, ttl=90, allow=['src/main.rs'])
                 flow, inbox, web = MagicMock(), MagicMock(), MagicMock()
                 inbox.command = ['python3', 'adapter.py']
                 inbox.receive.return_value = b'patchlab 1\n'
@@ -29,6 +29,26 @@ class Start(unittest.TestCase):
                 self.assertEqual(flow.prepare.called, answer == 'BUILD\n')
                 self.assertEqual(web.called, answer == 'BUILD\n')
                 flow.decide.assert_not_called()
+
+    def test_coding_refuses_missing_kernel_before_owner_input(self):
+        script = Path(__file__).resolve().parents[1] / 'tools/flow/start.py'
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cli = home / 'provider'
+            cli.write_text('#!/bin/sh\ntouch "${0}.called"\n')
+            cli.chmod(0o700)
+            for key in ('root', 'baseline', 'assets', 'scratch'):
+                (home / key).mkdir(mode=0o700)
+            flags = [f'--{key}={home / key}' for key in ('root', 'baseline', 'assets', 'scratch', 'session')]
+            for provider in ('codex', 'hermes', 'claude'):
+                result = subprocess.run([sys.executable, '-ISB', script, *flags, '--workspace', 'a' * 32,
+                                         '--allow', 'src/main.rs', '--raosd', sys.executable,
+                                         '--patchlab', sys.executable, '--coding-' + provider, cli],
+                                        input=b'', capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'BuildVM preflight: kernel', result.stderr)
+                self.assertFalse((home / 'session').exists())
+                self.assertFalse((home / 'provider.called').exists())
 
     def test_missing_native_is_reported_before_owner_input(self):
         script = Path(__file__).resolve().parents[1] / 'tools/flow/start.py'
@@ -79,7 +99,7 @@ class Start(unittest.TestCase):
         inbox.command = ['python3', 'adapter.py']
         inbox.receive.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
-            start.run(MagicMock(ttl=60), io.StringIO(), flow, inbox, web)
+            start.run(MagicMock(ttl=60, coding=None), io.StringIO(), flow, inbox, web)
         inbox.close.assert_called_once()
         flow.prepare.assert_not_called()
         web.assert_not_called()

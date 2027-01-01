@@ -63,19 +63,21 @@ Use the same trusted release for the verifier and console. Follow the
 [owner receipt precautions](verify.md#owner-preview): canonical absolute paths,
 private 0700 receipt directory outside the service root and inputs, no other
 writers or untrusted same-UID processes. With `$base` and `$flag` as above,
-`$run` the service directory and `$id` the completed run ID, in trusted Bash:
+`$run` the service directory, `$daemon` the trusted absolute path to the running
+`raosd` executable and `$id` the completed run ID, in trusted Bash:
 
 ```bash
 set +ax
 receipts=$(mktemp -d) || exit 1
-preview=$(printf '%s\n' "$owner_key" | raosd preview "$run" "$id") || exit 1
+preview=$(printf '%s\n' "$owner_key" | "$daemon" preview "$run" "$id") || exit 1
 header=${preview%%$'\n'*}
 [[ ${preview#*$'\n'} == $'M src/main.rs\nversion '"$flag" ]] || exit 1
 read -r tag rid parent checkpoint child rest <<<"$header"
 [[ $tag == preview && $rid == "$id" && $child =~ ^[a-f0-9]{32}$ ]] || exit 1
 python3 -IB workbench/verify_version.py "$base" "$run/workspaces/$child/tree" "$flag" \
   --review "$receipts" "$header" || exit 1
-printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" --receipts "$receipts"
+printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" \
+  --daemon "$daemon" --receipts "$receipts"
 ```
 
 Only success publishes `<run-id>.json` (0600, no replacement). Reopen **Preview

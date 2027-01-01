@@ -48,6 +48,19 @@ QEMU exit 0 elapsed seconds 37.84
 """
 
 
+class CargoDuration(unittest.TestCase):
+    def test_minute_profiles(self):
+        header = 'package sha256 abc files 1\nUNTRUSTED guest output (not a verdict):\n'
+        serial = header + GOOD.replace('11.83s', '1m 35s').replace('9.16s', '55.42s')
+        self.assertTrue(controller._observed(serial, 'abc', 1))
+        self.assertTrue(controller._observed(serial.replace('55.42s', '2m 03s'), 'abc', 1))
+        for duration in ('1m', '1m 60s', '1m -1s', '1m 3.5s', '1m 35s extra'):
+            with self.subTest(duration=duration):
+                self.assertFalse(controller._observed(serial.replace('1m 35s', duration), 'abc', 1))
+        self.assertFalse(controller._observed(serial.replace('0 failed', '1 failed'), 'abc', 1))
+        self.assertFalse(controller._observed(serial.replace('status 0', 'status 1'), 'abc', 1))
+
+
 class RecordingLedger:
     def __init__(self, fail=None):
         self.events = []
@@ -120,6 +133,190 @@ class Controller(unittest.TestCase):
     def cli(self, op, *args):
         return sp.check_output([self.daemon, op, self.root, *args], input=self.owner + b'\n',
                                timeout=5).decode()
+
+    @unittest.skipUnless(os.environ.get('ATTEST_CLI'), 'requires Rusty Attest')
+    def test_verified_accept_then_restore(self):
+        from coding_history import history
+        from history_view import render
+        from ledger import Ledger
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = self.args['ledger'] = Ledger(Path(os.environ['ATTEST_CLI']), evidence)
+        parent = self.session.parent
+        original = controller._tree(self.live)
+        installed = self.daemon.read_bytes()
+        self.coding('codex', accept=True)
+        report = history(parent, ledger)
+        self.assertIn('checkpoint', report)
+        self.assertIn('promoted_head', report)
+        self.assertEqual(report['target'], self.head)
+        promoted = self.cli('inspect', self.wid).split()[2]
+        self.assertNotEqual(promoted, self.head)
+        self.assertEqual(report['promoted_head'], promoted)
+        self.assertEqual(controller._tree(self.live), {**original, 'src/main.rs': b'new'})
+        page = render([report], fixtures=True)
+        self.assertIn(promoted, page)
+        self.assertIn(report['checkpoint'], page)
+        from coding_history import reconcile
+
+        def snapshot():
+            return reconcile(parent, ledger, self.daemon, self.root, self.owner + b'\n')
+
+        self.assertNotIn('current', report)
+        self.assertIs(snapshot().get('current'), True)
+        stale = sp.run([self.daemon, 'restore', self.root, self.wid, self.head, report['checkpoint']],
+                       input=self.owner + b'\n', capture_output=True, timeout=5)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn(b'stale_revision', stale.stderr)
+        self.assertEqual(self.cli('inspect', self.wid).split()[2], promoted)
+        self.assertEqual(controller._digest(controller._tree(self.live)), report['candidate'])
+        restored = self.cli('restore', self.wid, promoted, report['checkpoint']).split()[2]
+        self.assertNotIn(restored, (promoted, self.head))
+        self.assertEqual(self.cli('inspect', self.wid).split()[2], restored)
+        self.assertEqual(controller._tree(self.live), original)
+        self.assertEqual(controller._tree(self.base, private=False), original)
+        self.assertEqual(self.daemon.read_bytes(), installed)
+        self.assertEqual(history(parent, ledger), report)
+        changed = snapshot()
+        self.assertIs(changed['current'], False)
+        self.assertEqual(changed['state'], 'accepted')
+        self.assertIn('Changed', render([changed], fixtures=True))
+        outcome = self.session / 'outcome'
+        outcome.rename(self.session / 'held')
+        with self.assertRaises(ValueError):
+            reconcile(parent, ledger, self.daemon, self.root, self.owner + b'\n')
+        (self.session / 'held').rename(outcome)
+        (self.session / 'accepted.json').write_bytes(b'{}')
+        with self.assertRaises(ValueError):
+            history(parent, ledger)
+
+    def coding(self, provider, allowed=True, *, accept=False):
+        import io
+        import coding_dispatch
+        from proposal import Inbox
+
+        home = self.session.parent
+        session = home / 'inbox'
+        session.mkdir(mode=0o700)
+        flow = controller.Flow(**self.args)
+        box = Inbox(baseline=self.base, allow=['src/main.rs'], target=flow.target,
+                    session=session, ttl=30, python_mcp=True)
+        self.addCleanup(box.close)
+        tty = io.StringIO()
+        tty.readline = io.StringIO(f'SEND {provider}\nBUILD\n').readline
+        original = controller._tree(self.live)
+        installed = self.daemon.read_bytes()
+
+        def exchange(text):
+            self.assertTrue(allowed, 'sent source outside Flow scope')
+            self.assertIn(text, tty.getvalue())
+            return json.dumps(dict(id=json.loads(text)['id'], replacement='new')).encode()
+
+        with patch.object(coding_dispatch, 'Review') as web:
+            coding_dispatch.dispatch(tty, flow, box, home, {provider: exchange}, provider,
+                                     'Replace old with new', 'src/main.rs', 'old')
+            web.assert_called_once()
+        self.assertFalse(box.grant.exists())
+        self.assertEqual((home / 'proposal.bin').read_bytes(), self.proposal)
+        review = flow.preview()
+        self.assertEqual(review['files'], ['src/main.rs'])
+        if accept:
+            result = flow.decide('accept', review['run'], review['target'], review['candidate'])
+            self.assertEqual(result['state'], 'accepted')
+            return
+        result = flow.decide('reject', review['run'], review['target'], review['candidate'])
+        self.assertEqual(result['state'], 'rejected')
+        self.assertEqual(controller._tree(self.live), original)
+        self.assertEqual(controller._tree(self.base, private=False), original)
+        self.assertEqual(installed, self.daemon.read_bytes())
+
+    @unittest.skipUnless(os.environ.get('ATTEST_CLI'), 'requires Rusty Attest')
+    def test_coding_history(self):
+        from ledger import Ledger
+        binary = Path(os.environ['ATTEST_CLI'])
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.args['ledger'] = Ledger(binary, evidence)
+        self.coding('hermes')
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
+        before = self.args['ledger'].verify()
+        home = self.session.parent
+        (home / 'inbox').rename(home / 'retired')
+        self.addCleanup((home / 'retired').rename, home / 'inbox')
+        command = [sys.executable, '-ISB', ROOT / 'tools/flow/coding_history.py',
+                   '--session', home, '--attest-cli', binary, '--attest-dir', evidence]
+
+        def reopen():
+            return sp.run(command, env={}, stdin=sp.DEVNULL, capture_output=True, timeout=15)
+
+        result = reopen()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['provider'], 'hermes')
+        self.assertEqual(report['state'], 'rejected')
+        self.assertEqual(report['workspace'], self.wid)
+        self.assertEqual(report['target'], self.head)
+        self.assertIs(report['observed'], True)
+        self.assertEqual(report['candidate'], controller._digest(
+            controller._tree(self.session / 'output/candidate')))
+        self.assertEqual(reopen().stdout, result.stdout)
+        def export(*args):
+            return sp.run([*command, '--html', *args], env={}, stdin=sp.DEVNULL,
+                          capture_output=True, timeout=15)
+
+        page = export()
+        self.assertEqual(page.returncode, 0, page.stderr)
+        self.assertIn(b'<details', page.stdout)
+        self.assertIn(b'Read-only', page.stdout)
+        self.assertIn(b"default-src 'none'", page.stdout)
+        for field in ('run', 'workspace', 'target', 'candidate', 'proposal_sha256'):
+            self.assertIn(report[field].encode(), page.stdout)
+        for forbidden in (b'<script', b'<form', b'<button', b'http:', b'https:',
+                          self.owner, b'src/main.rs', b'guest process', str(home).encode()):
+            self.assertNotIn(forbidden, page.stdout)
+        self.assertIn(b'Offline fixtures', export('--fixtures').stdout)
+        for extra in (home, home / 'missing'):
+            failed = export('--session', extra)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, b'')
+
+        self.assertFalse((home / 'inbox').exists())
+        self.assertEqual(Ledger(binary, evidence).verify(), before)
+        for private in (self.owner, b'src/main.rs', b'old', b'new', b'guest process', b'grant'):
+            self.assertNotIn(private, result.stdout)
+
+        for path in (home / 'proposal.bin', self.session / 'review.json', self.session / 'outcome',
+                     self.session / 'output/candidate/src/main.rs', self.session / 'output/review.diff',
+                     evidence / 'receipts.json'):
+            with self.subTest(file=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b' ')
+                denied = reopen()
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(denied.stdout, b'')
+                path.write_bytes(saved)
+        decision = self.session / 'decision.json'
+        saved = decision.read_bytes()
+        decision.write_bytes(b'{"action":"accept",' + saved[1:])
+        self.assertNotEqual(reopen().returncode, 0)
+        decision.write_bytes(saved)
+        (self.session / 'outcome').unlink()
+        self.assertNotEqual(reopen().returncode, 0)
+        self.assertFalse((self.session / 'outcome').exists())
+        self.assertEqual(Ledger(binary, evidence).verify(), before)
+
+    def test_coding_scope_must_match_controller(self):
+        self.args['allow'] = ['src/config.rs']
+        with self.assertRaises(ValueError):
+            self.coding('codex', allowed=False)
+
+    def test_coding_codex_fixture(self):
+        self.coding('codex')
+
+    def test_coding_claude_fixture(self):
+        self.coding('claude')
+
+    def test_coding_hermes_fixture(self):
+        self.coding('hermes')
 
     def test_ingest_before_build(self):
         ledger = RecordingLedger()
@@ -368,6 +565,154 @@ class Controller(unittest.TestCase):
         self.cli('restore', self.wid, self.head, rev)
         self.assertEqual(self.flow.decide('accept', *self.ids)['state'], 'stale')
         self.assertEqual(len(self.cli('list').splitlines()), 1)
+
+    def test_failed_intent_blocks_promotion(self):
+        ledger = self.args['ledger'] = RecordingLedger('promotion_intent')
+        flow = controller.Flow(**self.args)
+        flow.ingest(self.proposal, provider='codex')
+        flow.prepare(self.proposal)
+        review = flow.preview()
+        result = flow.decide('accept', review['run'], review['target'], review['candidate'])
+        self.assertEqual(result['state'], 'unknown')
+        self.assertEqual(ledger.events[-1][1]['event'], 'promotion_intent')
+        self.assertEqual(self.cli('inspect', self.wid).split()[2], self.head)
+        self.assertEqual((self.live / 'src/main.rs').read_bytes(), b'old')
+        self.assertNotIn('op=promote', self.cli('events', self.wid, '0'))
+
+    @unittest.skipUnless(os.environ.get('ATTEST_CLI'), 'requires Rusty Attest')
+    def test_mixed_owner_report(self):
+        from ledger import Ledger
+        binary = Path(os.environ['ATTEST_CLI'])
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = self.args['ledger'] = Ledger(binary, evidence)
+        original = controller.Flow._cli
+
+        def interrupt_before(flow, op, *args):
+            if op == 'promote':
+                raise SystemExit('interrupted')
+            return original(flow, op, *args)
+
+        sessions = []
+        for provider in ('claude', 'hermes', 'codex'):
+            home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            sessions.extend(['--session', home])
+            self.session = self.args['session'] = home / 'review'
+            self.session.mkdir(mode=0o700)
+            if provider == 'hermes':
+                with patch.object(controller.Flow, '_cli', interrupt_before), self.assertRaises(SystemExit):
+                    self.coding(provider, accept=True)
+            else:
+                self.coding(provider, accept=provider == 'codex')
+        before = ledger.verify()
+        command = [sys.executable, '-ISB', ROOT / 'tools/flow/coding_history.py', '--html',
+                   '--reconcile', '--raosd', self.daemon, '--root', self.root,
+                   '--attest-cli', binary, '--attest-dir', evidence, *sessions]
+
+        def export():
+            return sp.run(command, input=self.owner + b'\n', capture_output=True, timeout=15)
+
+        result = export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'Completed (2)', result.stdout)
+        self.assertIn(b'Interrupted (1)', result.stdout)
+        rows = result.stdout.split(b'<details>')[1:]
+        self.assertEqual(len(rows), 3)
+        for row, expected in zip(rows, (b'Rejected', b'Unresolved', b'Accepted')):
+            self.assertIn(expected, row)
+        self.assertIn(b'Current', rows[-1])
+        self.assertNotIn(b'Current', rows[0])
+        self.assertNotIn(self.owner, result.stdout)
+        self.assertEqual(ledger.verify(), before)
+        (sessions[3] / 'review/promotion').unlink()
+        failure = export()
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertEqual(failure.stdout, b'')
+
+    def interrupted(self, committed):
+        from ledger import Ledger
+        binary = Path(os.environ['ATTEST_CLI'])
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = self.args['ledger'] = Ledger(binary, evidence)
+        original_cli = controller.Flow._cli
+        attempts = []
+
+        def interrupt(flow, op, *args):
+            if op != 'promote':
+                return original_cli(flow, op, *args)
+            attempts.append(op)
+            if committed:
+                original_cli(flow, op, *args)
+            raise SystemExit('interrupted')
+
+        with patch.object(controller.Flow, '_cli', interrupt), self.assertRaises(SystemExit):
+            self.coding('codex', accept=True)
+        self.assertEqual(attempts, ['promote'])
+        self.assertFalse((self.session / 'outcome').exists())
+        before = ledger.verify()
+        events = self.cli('events', self.wid, '0')
+        head = self.cli('inspect', self.wid).split()[2]
+        tree = controller._tree(self.live)
+
+        def inspect():
+            return sp.run([sys.executable, '-ISB', ROOT / 'tools/flow/check_promotion.py',
+                           '--session', self.session.parent, '--attest-cli', binary,
+                           '--attest-dir', evidence, '--raosd', self.daemon, '--root', self.root],
+                          env={}, input=self.owner + b'\n', capture_output=True, timeout=15)
+
+        def export(key=None):
+            return sp.run([sys.executable, '-ISB', ROOT / 'tools/flow/coding_history.py',
+                           '--html', '--reconcile', '--session', self.session.parent,
+                           '--attest-cli', binary, '--attest-dir', evidence,
+                           '--raosd', self.daemon, '--root', self.root], env={},
+                          input=(key or self.owner) + b'\n', capture_output=True, timeout=15)
+
+        first = inspect()
+        result = export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'Committed' if committed else b'Unresolved', result.stdout)
+        self.assertIn(b'Current' if committed else b'Do not retry', result.stdout)
+        for private in (self.owner, str(self.root).encode(), b'guest process', b'src/main.rs',
+                        b'<script', b'<button', b'<form', b'outcome for every run'):
+            self.assertNotIn(private, result.stdout)
+        self.assertEqual(export(b'0' * 64).stdout, b'')
+        candidate = self.session / 'output/candidate/src/main.rs'
+        original = candidate.read_bytes()
+        candidate.write_bytes(b'changed')
+        self.assertEqual(export().stdout, b'')
+        candidate.write_bytes(original)
+        self.assertEqual(first.returncode, 0 if committed else 1, first.stderr)
+        report = json.loads(first.stdout)
+        self.assertEqual(report['status'], 'committed' if committed else 'unknown')
+        if committed:
+            self.assertEqual(report['promoted_head'], head)
+            self.assertEqual(report['candidate'], controller._digest(tree))
+            self.assertEqual(report['current'], True)
+        else:
+            self.assertEqual(head, self.head)
+            self.assertEqual(tree['src/main.rs'], b'old')
+        self.assertEqual(inspect().stdout, first.stdout)
+        self.assertEqual(self.cli('events', self.wid, '0'), events)
+        self.assertEqual(controller._tree(self.live), tree)
+        self.assertEqual(ledger.verify(), before)
+        self.assertFalse((self.session / 'outcome').exists())
+        if committed:
+            (self.live / 'src/main.rs').write_bytes(b'later edit')
+            changed = json.loads(inspect().stdout)
+            self.assertEqual(changed['status'], 'committed')
+            self.assertFalse(changed['current'])
+            self.assertIn(b'Changed', export().stdout)
+            self.assertEqual((self.live / 'src/main.rs').read_bytes(), b'later edit')
+        (self.session / 'promotion').write_bytes(b'bad')
+        self.assertNotEqual(inspect().returncode, 0)
+        self.assertEqual(export().stdout, b'')
+
+    @unittest.skipUnless(os.environ.get('ATTEST_CLI'), 'requires Rusty Attest')
+    def test_interrupted_after_commit(self):
+        self.interrupted(True)
+
+    @unittest.skipUnless(os.environ.get('ATTEST_CLI'), 'requires Rusty Attest')
+    def test_interrupted_before_commit(self):
+        self.interrupted(False)
 
     def test_lost_promotion_response_never_retries(self):
         ledger = self.args['ledger'] = RecordingLedger()

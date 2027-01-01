@@ -1,7 +1,9 @@
 //! File and identity checks for a dedicated, trusted Linux service account.
 use std::fs;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -65,6 +67,79 @@ pub fn check_socket(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("untrusted management socket"));
     }
     Ok(())
+}
+
+// Linux SO_PEERCRED describes the listener on this connected socket, not
+// whichever process happens to own the pathname when the client checks it.
+#[repr(C)]
+#[derive(Default)]
+struct Credentials {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+fn peer_matches(stream: &UnixStream, root: &Path) -> io::Result<bool> {
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    unsafe extern "C" {
+        fn getsockopt(fd: i32, level: i32, opt: i32, value: *mut Credentials, len: *mut u32)
+        -> i32;
+    }
+    let mut peer = Credentials::default();
+    let mut len = size_of::<Credentials>() as u32;
+    // SAFETY: the connected stream stays open; both writable buffers have
+    // the Linux ucred and socklen_t layouts, with the exact supplied size.
+    let status = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            &mut peer,
+            &mut len,
+        )
+    };
+    if status != 0
+        || len as usize != size_of::<Credentials>()
+        || peer.pid <= 0
+        || peer.uid != getuid()
+    {
+        return Ok(false);
+    }
+    let process = Path::new("/proc").join(peer.pid.to_string());
+    let same = |a: &fs::Metadata, b: &fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+    if !same(
+        &fs::metadata("/proc/self/exe")?,
+        &fs::metadata(process.join("exe"))?,
+    ) {
+        return Ok(false);
+    }
+    // serve() holds the state directory open for its lifetime. A socket
+    // moved from another live instance of this build must not receive a key.
+    let state = fs::metadata(root)?;
+    let pid = peer.pid.to_string();
+    for entry in fs::read_dir(process.join("fd"))? {
+        let entry = entry?;
+        if !fs::metadata(entry.path()).is_ok_and(|file| same(&state, &file)) {
+            continue;
+        }
+        let info = fs::read_to_string(process.join("fdinfo").join(entry.file_name()))?;
+        if info.lines().any(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            matches!(fields.as_slice(), ["lock:", _, "FLOCK", "ADVISORY", "WRITE", holder, _, "0", "EOF"] if *holder == pid)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn check_peer(stream: &UnixStream, root: &Path) -> io::Result<()> {
+    if peer_matches(stream, root).unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(io::Error::other("untrusted management peer"))
+    }
 }
 
 pub fn timeout(root: &Path) -> io::Result<Duration> {

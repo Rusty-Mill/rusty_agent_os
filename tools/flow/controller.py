@@ -103,7 +103,9 @@ def _observed(text, digest, count):
     if not total or total[1] != str(len(rows)) or not all(
             re.fullmatch(r'test \S+ \.\.\. ok', row) for row in rows):
         return False
-    profile = r' profile \[unoptimized\] target\(s\) in \d+(?:\.\d+)?s'
+    # Cargo switches to whole minutes and seconds on slower builds.
+    duration = r'(?:\d+(?:\.\d+)?|[1-9]\d*m [0-5]?\d)s'
+    profile = r' profile \[unoptimized\] target\(s\) in ' + duration
     return bool(re.fullmatch('Finished `dev`' + profile, dev)
                 and command == 'cargo test --locked --offline'
                 and re.fullmatch('Finished `test`' + profile, test)
@@ -125,8 +127,14 @@ def _submit(ledger, facts):
 
 def reconcile_outcome(session: Path, ledger):
     """Owner-only replay of checked metadata. Never reconstruct or retry an action."""
+    return _submit(ledger, outcome_facts(session))
+
+
+def outcome_facts(session: Path):
     session = _directory(session)
-    decision = json.loads(_read(session / 'decision.json', 1024))
+    raw = _read(session / 'decision.json', 1024)
+    decision = json.loads(raw)
+    _require(json.dumps(decision).encode() == raw)
     _require(isinstance(decision, dict) and decision.keys() == {
         'run', 'workspace', 'target', 'candidate', 'review_sha256', 'action'})
     for name in ('run', 'workspace', 'target'):
@@ -140,8 +148,18 @@ def reconcile_outcome(session: Path, ledger):
              or (decision['action'] == 'reject' and state == 'rejected'))
     proposal = hashlib.sha256(_read(session / 'proposal', 1 << 20)).hexdigest()
     facts = dict(event='outcome', state=state, proposal_sha256=proposal, **decision)
+    # Before checkpoint recording, accepted outcomes had no extra fields.
+    accepted = session / 'accepted.json'
+    if state == 'accepted' and accepted.exists():
+        raw = _read(accepted, 256)
+        refs = json.loads(raw)
+        _require(isinstance(refs, dict) and refs.keys() == {'checkpoint', 'promoted_head'})
+        _require(json.dumps(refs, sort_keys=True).encode() == raw)
+        _require(all(isinstance(v, str) and re.fullmatch(_ID, v) for v in refs.values()))
+        _require(refs['promoted_head'] != decision['target'])
+        facts.update(refs)
     _require(_read(session / 'outcome.sha256', 64) == _checksum(facts))
-    return _submit(ledger, facts)
+    return facts
 
 
 class Flow:
@@ -152,6 +170,7 @@ class Flow:
         self._lock = threading.Lock()
         self._ledger = ledger
         self._proposal = None
+        self._coding = False
         self._review = None
         self._state = 'pending'
         self._workspace = workspace
@@ -238,16 +257,27 @@ class Flow:
         self._record('outcome', state=state, **binding)
         self._state = state
 
-    def ingest(self, patch: bytes):
+    def check_selection(self, baseline, path):
         with self._lock:
-            self._ingest(patch)
+            _require(self._state == 'pending' and self._proposal is None)
+            _require(baseline == self._baseline and path in self._allow)
+            self._check_parent()
 
-    def _ingest(self, patch):
+    def ingest(self, patch: bytes, *, provider=None):
+        with self._lock:
+            self._ingest(patch, provider)
+
+    def _ingest(self, patch, provider=None):
         _require(isinstance(patch, bytes) and len(patch) <= 1 << 20 and self._state == 'pending')
         digest = hashlib.sha256(patch).hexdigest()
         if self._proposal is None:
+            details = dict(baseline_sha256=_digest(self._original))
+            if provider is not None:
+                _require(provider in ('codex', 'claude', 'hermes'))
+                details['provider'] = provider
+                self._coding = True
             self._proposal = digest
-            self._record('proposal', baseline_sha256=_digest(self._original))
+            self._record('proposal', **details)
         else:
             _require(self._proposal == digest)
 
@@ -328,19 +358,26 @@ class Flow:
         _require(_tree(tree) == files)
         revision = self._snapshot(child, head)
         _require(self._revalidate(review) == _tree(tree))
-        return child, revision
+        return child, revision, base
 
-    def _decide_once(self, action, review):
+    def _decide_once(self, action, review, binding):
         if action == 'reject':
             return 'rejected'
         try:
-            child, revision = self._stage(review)
+            child, revision, checkpoint = self._stage(review)
         except (ValueError, FileNotFoundError):
             return 'stale'
         _save(self._session / 'promotion', f'{child} {revision}\n'.encode())
+        if self._coding:
+            # Bind the exact pending operation before any potentially ambiguous commit.
+            self._record('promotion_intent', child=child, revision=revision,
+                         checkpoint=checkpoint, **binding)
         kind, wid, head, _ = self._cli('promote', self._workspace, child, revision)
         _require(kind == 'workspace' and wid == self._workspace and head != self.target
                  and head == self._head() and _digest(_tree(self._live(wid))) == review['candidate'])
+        refs = dict(checkpoint=checkpoint, promoted_head=head)
+        _save(self._session / 'accepted.json', json.dumps(refs, sort_keys=True).encode())
+        binding.update(refs)
         return 'accepted'
 
     def decide(self, action: str, run: str, target: str, candidate: str):
@@ -363,7 +400,7 @@ class Flow:
                 _save(self._session / 'decision.json', json.dumps(evidence).encode())
                 self._record('decision', **binding)
                 try:
-                    state = self._decide_once(action, review)
+                    state = self._decide_once(action, review, binding)
                 except (OSError, ValueError, sp.SubprocessError):
                     state = 'unknown'
                 self._finish(state, binding)

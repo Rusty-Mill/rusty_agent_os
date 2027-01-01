@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import selectors
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 
 
@@ -90,12 +93,67 @@ class ConsoleTest(unittest.TestCase):
         self.assertTrue(Path(__file__).with_name('serve.py').is_file(),
                         'owner console entry point is not implemented')
         import serve
-        server = serve.Console(self.root, self.key, self.browser_code)
+        server = serve.Console(self.root, self.key, self.browser_code, daemon=self.binary)
         self.assertEqual(server.socket.getsockname()[0], '127.0.0.1')
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         self.addCleanup(self.close_console, server, thread)
+
+    def test_cli_checks_source_and_packaged_daemon(self):
+        source = Path(__file__).with_name('serve.py')
+        app = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (app / 'bin').mkdir()
+        (app / 'bin/raosd').symlink_to(self.binary)
+        (app / 'console').mkdir()
+        for name in ('serve.py', 'monitor.py', 'usage_receipt.py'):
+            (app / 'console' / name).write_bytes(source.with_name(name).read_bytes())
+        packaged = app / 'console/serve.py'
+        override = subprocess.run([sys.executable, '-ISB', packaged, self.root, '--daemon', self.binary],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        self.assertEqual(override.returncode, 2)
+        for script, args, expected in ((source, ['--daemon', self.binary], 200),
+                                       (source, ['--daemon', sys.executable], 503),
+                                       (packaged, [], 200)):
+            with self.subTest(script=script, args=args):
+                master, slave = os.openpty()
+                self.addCleanup(os.close, master)
+                with os.fdopen(slave, 'rb') as tty:
+                    proc = subprocess.Popen([
+                        sys.executable, '-ISB', '-c',
+                        'import os,fcntl,termios,sys; fcntl.ioctl(int(sys.argv[1]),termios.TIOCSCTTY,0); '
+                        'os.execv(sys.argv[2],sys.argv[2:])', str(slave), sys.executable, '-ISB',
+                        script, self.root, *args],
+                        start_new_session=True, pass_fds=(tty.fileno(),), stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.addCleanup(self.reap, proc)
+                proc.stdin.write(self.key)
+                proc.stdin.close()
+                banner = b''
+                with selectors.DefaultSelector() as selector:
+                    selector.register(master, selectors.EVENT_READ)
+                    while banner.count(b'\n') < 2:
+                        self.assertTrue(selector.select(5), 'missing console banner')
+                        chunk = os.read(master, 512)
+                        self.assertTrue(chunk, 'console closed before banner')
+                        banner += chunk
+                address, code = banner.decode().splitlines()
+                self.port = int(address.removeprefix('Open http://127.0.0.1:').rstrip('/'))
+                self.browser_code = code.removeprefix('Browser code: ')
+                self.assertEqual(self.get('/api/workspaces')[0], expected)
+
+    def test_console_rejects_same_user_listener_before_request(self):
+        import serve
+        path = self.root / 'replacement.sock'
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen()
+            listener.settimeout(2)
+            with self.assertRaises(serve.Unavailable):
+                serve.service(path, self.key, 'list', daemon=self.binary, deadline=time.monotonic() + 1)
+            with listener.accept()[0] as conn:
+                self.assertEqual(len(conn.recv(256)), 0)
 
     def start_daemon(self):
         proc = subprocess.Popen([self.binary, 'serve', self.root], stdin=subprocess.PIPE,

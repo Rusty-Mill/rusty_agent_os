@@ -23,7 +23,7 @@ class Live(test_service.Service):
         paths = [self.root / 'workspaces' / item / 'tree/note' for item in (wid, child)] + [original]
         before = [p.read_bytes() for p in paths]
         code = secrets.token_hex(32)
-        with serve.Console(self.root, self.key, code) as gateway:
+        with serve.Console(self.root, self.key, code, daemon=self.binary) as gateway:
             worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
             worker.start()
 
@@ -74,7 +74,7 @@ class Live(test_service.Service):
         before, after = parent_note.read_bytes(), child_note.read_bytes()
         self.assertNotEqual(before, after)
         code = secrets.token_hex(32)
-        with serve.Console(self.root, self.key, code) as gateway:
+        with serve.Console(self.root, self.key, code, daemon=self.binary) as gateway:
             worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
             worker.start()
 
@@ -130,7 +130,7 @@ class Live(test_service.Service):
     def test_owner_previews_saved_result_and_original_target_after_head_changes(self):
         old, wid, head, agent, original = self.edit_fixture()
         code = secrets.token_hex(32)
-        with serve.Console(self.root, self.key, code) as gateway:
+        with serve.Console(self.root, self.key, code, daemon=self.binary) as gateway:
             worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
             worker.start()
 
@@ -194,7 +194,7 @@ class Live(test_service.Service):
     def test_owner_cancel_requires_origin_and_code_and_audits_stop(self):
         _, wid, head, agent, original = self.edit_fixture()
         code = secrets.token_hex(32)
-        with serve.Console(self.root, self.key, code) as gateway:
+        with serve.Console(self.root, self.key, code, daemon=self.binary) as gateway:
             worker = threading.Thread(target=gateway.serve_forever, args=(0.01,))
             worker.start()
 
@@ -240,7 +240,7 @@ class Live(test_service.Service):
     def test_run_and_publications_match_cli(self):
         _, wid, head, agent, original = self.edit_fixture()
         code = secrets.token_hex(32)
-        with serve.Console(self.root, self.key, code) as gateway:
+        with serve.Console(self.root, self.key, code, daemon=self.binary) as gateway:
             worker = threading.Thread(target=gateway.serve_forever, args=(0.05,))
             worker.start()
 

@@ -54,14 +54,14 @@ def decide(provider: str, binary: Path, task: str, stop: threading.Event) -> boo
         return False
 
 
-def _run(args, cwd, env, data, stop):
+def _run(args, cwd, env, data, stop, *, reply_limit=None):
     deadline = time.monotonic() + TIMEOUT
     if stop.is_set():
         return False
     with subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
-            return _exchange(proc, data, stop, deadline)
+            return _exchange(proc, data, stop, deadline, reply_limit)
         finally:
             if proc.returncode is None:
                 try:
@@ -70,7 +70,7 @@ def _run(args, cwd, env, data, stop):
                     pass
 
 
-def _exchange(proc, data, stop, deadline):
+def _exchange(proc, data, stop, deadline, reply_limit):
     # Bound both directions even if the CLI never reads, floods stdout, or closes it early.
     pending = memoryview(data)
     output = b''
@@ -87,8 +87,9 @@ def _exchange(proc, data, stop, deadline):
                     status = proc.wait(timeout=min(remaining, 0.1))
                 except subprocess.TimeoutExpired:
                     continue
-                return (status == 0 and output in _ACCEPT and not stop.is_set()
-                        and time.monotonic() < deadline)
+                if status or stop.is_set() or time.monotonic() >= deadline:
+                    return False
+                return output in _ACCEPT if reply_limit is None else output
             for key, _ in selector.select(min(remaining, 0.1)):
                 if key.fileobj is proc.stdin:
                     pending = pending[os.write(key.fd, pending):]
@@ -96,10 +97,13 @@ def _exchange(proc, data, stop, deadline):
                         selector.unregister(proc.stdin)
                         proc.stdin.close()
                 else:
-                    chunk = os.read(key.fd, 16)
+                    chunk = os.read(key.fd, 16 if reply_limit is None else 8192)
                     if not chunk:
                         selector.unregister(proc.stdout)
                     output += chunk
-                    if not any(token.startswith(output) for token in _ACCEPT):
+                    if reply_limit is not None:
+                        if len(output) > reply_limit:
+                            return False
+                    elif not any(token.startswith(output) for token in _ACCEPT):
                         return False
     return False

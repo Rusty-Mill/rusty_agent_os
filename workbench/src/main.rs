@@ -196,6 +196,7 @@ fn run() -> io::Result<()> {
             let key = OwnerKey::read()?;
             check_socket(&path)?;
             let mut stream = UnixStream::connect(path)?;
+            config::check_peer(&stream, root)?;
             stream.write_all(&key.0)?;
             stream.write_all(command.as_bytes())?;
             stream.shutdown(Shutdown::Write)?;

@@ -97,7 +97,8 @@ class Review(test_service.Service):
             with self.assertRaises(ValueError):
                 serve.Console(self.root, self.key, code, receipts=folder)
             folder.chmod(0o700)
-            with serve.Console(self.root, self.key, code, receipts=folder) as gateway:
+            with serve.Console(self.root, self.key, code, receipts=folder,
+                               daemon=self.binary) as gateway:
                 thread = threading.Thread(target=gateway.serve_forever, args=(.02,))
                 thread.start()
 

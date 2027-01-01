@@ -8,11 +8,15 @@ forward the port, place it behind a proxy, use it in a shared browser profile,
 or give workloads access to the service account or its browser session.
 
 With the daemon running as described in the repository README, use the same
-private stdin pipe as `raosd list` (example for the trusted Bash controller):
+private stdin pipe as `raosd list`. For a source checkout, set `$daemon` to
+the trusted absolute executable path used to start the service (the README's
+`$prefix/bin/raosd`). The packaged console uses its own `bin/raosd` and takes
+no `--daemon` option. Both check the peer executable and state lock before
+sending the owner key. From the trusted Bash controller:
 
 ```bash
 set +ax
-printf '%s\n' "$owner_key" | python3 -B workbench/console/serve.py "$run"
+printf '%s\n' "$owner_key" | python3 -ISB workbench/console/serve.py "$run" --daemon "$daemon"
 ```
 
 Use Python 3.11+ from a checkout you trust. The console binds a fresh port on

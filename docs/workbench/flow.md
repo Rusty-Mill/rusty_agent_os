@@ -17,6 +17,18 @@ preimage is not proof of provenance. Keep the daemon, empty 0700 session and
 0700 VM scratch separate and outside the checkout. Trust the launcher, Python,
 Rust binaries, PATH, RUSTUP_HOME and VM assets, never tools from a proposal.
 
+BuildVM checks the private scratch filesystem before coding input, again after
+`SEND` and `BUILD`, and before staging. It budgets the source limit, both helper
+copies, the installed Rust runtime, the overlay and boot archive together,
+filesystem rounding, directory entries and **256 MiB** of free headroom. The
+required size depends on the local toolchain. A last check before writing the
+archive counts only the remaining work. The check uses space available to the
+non-root account and checks free inodes where reported. Cooperating BuildVM runs on the same device in the same Linux network
+namespace exclude one another through cleanup, including across scratch paths.
+A busy preflight refuses immediately. A successful preflight cannot reserve space
+through provider dispatch or protect against unrelated writers or quotas. A refusal after a
+provider reply cannot undo the request. Do not automatically resend it.
+
 1. Construct `Flow(raosd=..., root=..., owner=..., workspace=..., baseline=...,
    allow=..., patchlab=..., assets=..., scratch=..., session=...)` with paths as
    `Path` objects. Use the raw 64 ASCII hex bytes without LF for `owner`; only
@@ -99,3 +111,161 @@ uses real owner CLI requests, and substitutes a controlled subprocess for the
 VM runner. Evidence tests use a recording sink with injected failures. These
 checks require neither a model nor VM assets and do not test isolation or
 the real Attest binary.
+
+## Opt-in 0.8 coding trial (trusted source checkout only)
+
+For a disposable fixture, use the same `tools/flow/start.py` owner invocation
+with **one** `--allow src/main.rs` and exactly one trusted executable:
+
+- `--coding-codex /absolute/path/to/codex` for restricted text input;
+- `--coding-hermes /absolute/path/to/hermes` for the existing one-shot Hermes
+  profile. Check the upstream provider and model in the local preview;
+- `--coding-claude /absolute/path/to/claude` for a single text turn with no
+  Workbench bridge, unlike 0.7 Claude dispatch.
+
+Do not combine with `--python-mcp`. Coding mode uses the in-process Inbox;
+it never starts an MCP client or the 0.7 edit-note classifier. A saved provider
+name is not a credential. Use only a stationary trusted CLI, HOME and account.
+The model has no Workbench tools. The CLI is trusted host software, not a VM:
+it can read its own credentials, add metadata and incur costs. The time limit
+is not a spending cap. Do not use private source or secrets.
+
+Enter a single short JSON line at the terminal, not on the command line:
+
+```json
+{"instruction":"Saturate at 255","source":"fn next(x: u8) -> u8 { x + 1 }"}
+```
+
+The span must match exactly once. Check the local scope and exact CLI input.
+Only the matching `SEND codex`, `SEND hermes` or `SEND claude` submits it. The CLI runs once in an empty directory with
+restricted text settings, a 75-second deadline and 256 KiB stdout limit.
+A timeout or ambiguous response does not mean the provider saw nothing.
+Do not replay. Only a single matching JSON response can reach Patchlab.
+Inspect the quoted replacement and proposal digest before typing `BUILD`.
+Declining stops before VM launch. Build success is not promotion approval;
+review separately and reject the disposable trial in the browser.
+
+Offline route tests (recording executable only):
+`python3 -B -m unittest discover -s tests -p 'test_coding*.py'`.
+
+### Reopen a completed coding review without a grant
+
+Enable `--attest-cli` and `--attest-dir` **at launch**. Keep the private session
+and separate ledger stationary. After the decision, stop the review process.
+The owner can check one session even with the daemon stopped and Inbox absent:
+
+```sh
+python3 -ISB tools/flow/coding_history.py --session "$SESSION" \
+  --attest-cli "$ATTEST_CLI" --attest-dir "$ATTEST_DIR"
+```
+
+The reader needs no owner key, provider, grant, VM or live workspace. It checks
+the four saved Rusty Attest observations (proposal, build/test, decision and
+outcome), both patch copies, the candidate tree, diff and saved review. It
+prints JSON metadata only. The provider names the configured route, not proof
+of a live model. `evidence: verified` means consistency with the supplied local
+ledger, not independent proof of guest correctness or of current workspace
+state. The recorded `observed` flag can be false and a recorded `unknown`
+outcome remains unknown. An incomplete, changed, legacy or unrecorded session
+cannot be verified by this command. Never retry a decision based on a read
+failure. The reader neither repairs records nor resumes work.
+
+### Read-only browser snapshot
+
+Use `--html` and repeat `--session` for completed runs in the same ledger.
+The report follows argument order. Verification of every run precedes output;
+duplicate run IDs or unavailable evidence fail the entire export. Use a new
+file outside the session and ledger, in a private owner directory:
+
+```sh
+umask 077
+report=$(mktemp --suffix=.html "$PRIVATE_DIR/history.XXXXXXXX")
+python3 -ISB tools/flow/coding_history.py --html \
+  --attest-cli "$ATTEST_CLI" --attest-dir "$ATTEST_DIR" \
+  --session "$FIRST" --session "$SECOND" > "$report" && printf '%s\n' "$report"
+```
+
+Add `--fixtures` for runs made with recording stand-ins. This label is supplied
+by the operator. Open the resulting file locally. Expand rows to inspect IDs
+and hashes, not raw code or guest output. No script, server or new credentials
+are needed. Keep the file private: it contains workspace and run identifiers.
+A copied snapshot cannot recheck its own integrity. Regenerate from the original
+sessions and ledger to reverify the evidence.
+
+### Accepted revisions and owner rollback
+
+New accepted reviews record the pre-promotion snapshot (`checkpoint`) and
+confirmed managed revision (`promoted_head`) in the outcome. The same fields
+appear in verified JSON and the expanded browser row. They are historical
+references, not authority. Old records may lack both. Never infer either from
+another run or treat the target revision as the snapshot ID.
+
+For a separate owner-approved rollback, keep the workspace quiescent with no
+writers or live grants. Verify the run, workspace and action, then compare the
+current head with `promoted_head` **and** the live file tree with the recorded
+candidate digest. Head equality alone cannot rule out uncommitted edits. Stop
+on any difference or unknown outcome. Use the existing owner-only daemon
+`restore` with that workspace, the exact promoted head and prior checkpoint;
+never substitute a newer head or retry an uncertain result. Verify the returned
+new head and compare the restored paths and bytes with the trusted baseline.
+The original review remains accepted. Restore is a separate workspace event,
+not a rewrite of that decision or a change to the running installation.
+
+### Interrupted coding acceptance: inspect, never replay
+
+With Attest enabled, a coding acceptance records `promotion_intent` after the
+child snapshot and before invoking `promote`. Failure to record it stops the
+promotion. This is an intent, not a receipt. A crash may leave a staged child
+or checkpoint without a published parent change.
+
+Stop other writers. With the original trusted daemon serving the private root,
+use the same private owner-key **stdin pipe** as `start.py` (never an argument).
+The following command reads that pipe and accepts only trusted absolute paths:
+
+```sh
+python3 -ISB tools/flow/check_promotion.py --session "$SESSION" \
+  --raosd "$RAOSD" --root "$ROOT" --attest-cli "$ATTEST_CLI" --attest-dir "$ATTEST_DIR"
+```
+
+The command checks the saved decision, proposal, review, staged child and
+Attest records. It queries only `events` and `inspect`. A unique matching
+committed promotion reports `committed` (exit 0). `current` additionally
+checks whether the promoted revision and candidate bytes are still present.
+False does not reverse the historical commit. No match, no intent, invalid
+records or unavailable service means `unknown` (exit 1), **not** permission
+to retry. This is an owner observation, not a new decision. It never writes
+an outcome, restores a grant or changes the historical review. For a missing
+terminal record the completed-review exporter still fails closed.
+
+### Include interrupted decisions in the history browser
+
+Use `--html --reconcile` only from a trusted owner process with the original
+private daemon available. Keep other writers stopped. Supply the owner key on
+private stdin, not through a browser, command argument or environment variable.
+Use the same private output precautions as for the completed report above.
+
+```sh
+python3 -ISB tools/flow/coding_history.py --html --reconcile \
+  --raosd "$RAOSD" --root "$ROOT" --attest-cli "$ATTEST_CLI" \
+  --attest-dir "$ATTEST_DIR" --session "$FIRST" --session "$SECOND"
+```
+
+A single export can include completed and interrupted runs from the same daemon
+and ledger. Completed rows retain their recorded decisions. In reconciliation
+mode an accepted row with a promoted revision also checks the current head and
+file digest. **Changed** includes later restores, not just subsequent edits.
+Rejected and older rows without a promoted revision have no currency claim.
+The Completed and Interrupted filters separate the two sources of evidence;
+Changed overlaps both. Filters operate on the local snapshot, not the daemon.
+
+An interrupted acceptance with
+verified intent gets a separate observation, never a reconstructed outcome:
+
+- **Committed / Current**: one matching publication, same head and files.
+- **Committed / Changed**: one matching publication, later head or different files.
+- **Unresolved**: the event scan could not establish a unique commit. Never replay.
+
+Missing or inconsistent evidence, an unreadable event log or a failed owner
+query prevents export. A missing saved outcome cannot hide one already in the
+ledger. Only export needs the daemon for reconciliation. Opening the resulting
+HTML is offline; it carries no key, executable action or refresh capability.

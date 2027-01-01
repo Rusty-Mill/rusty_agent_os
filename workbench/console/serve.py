@@ -44,7 +44,36 @@ EVENT_FIELDS = set('''workspace seq time_ms request_id subject grant target op k
     cause status output_revision verifier stream bytes truncated redacted'''.split())
 
 
-def service(socket_path, key, command, *, deadline=None):
+def check_peer(conn, root, daemon):
+    pid, uid, _ = struct.unpack('iII', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if pid <= 0 or uid != os.geteuid():
+        raise Unavailable()
+    process = Path('/proc') / str(pid)
+    try:
+        if not daemon.samefile(process / 'exe'):
+            raise Unavailable()
+        # The running daemon retains the private state directory lock.
+        state = root.stat()
+        with os.scandir(process / 'fd') as entries:
+            for entry in entries:
+                try:
+                    if not os.path.samestat(state, entry.stat()):
+                        continue
+                    info = (process / 'fdinfo' / entry.name).read_bytes()
+                    for line in info.splitlines():
+                        fields = line.split()
+                        if (len(fields) == 9 and fields[0] == b'lock:'
+                                and fields[2:6] == [b'FLOCK', b'ADVISORY', b'WRITE', str(pid).encode()]
+                                and fields[-2:] == [b'0', b'EOF']):
+                            return
+                except FileNotFoundError:
+                    continue  # A transient descriptor closed during enumeration.
+    except OSError:
+        pass
+    raise Unavailable()
+
+
+def service(socket_path, key, command, *, deadline=None, daemon=None):
     if deadline is None:
         deadline = monotonic() + 6
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -53,9 +82,7 @@ def service(socket_path, key, command, *, deadline=None):
             raise Unavailable()
         conn.settimeout(budget)
         conn.connect(os.fspath(socket_path))
-        _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        if uid != os.geteuid():
-            raise Unavailable()
+        check_peer(conn, socket_path.parent, daemon or Path(__file__).resolve().parents[1] / 'bin/raosd')
         conn.sendall(key + command.encode('ascii'))
         conn.shutdown(socket.SHUT_WR)
         raw = bytearray()
@@ -165,7 +192,8 @@ def timeline(rows, wid, after):
 
 
 class Console(HTTPServer):
-    def __init__(self, root, owner_key, browser_code, *, receipts=None, mux=None, dashboard=None):
+    def __init__(self, root, owner_key, browser_code, *, receipts=None, mux=None, dashboard=None, daemon=None):
+        self.daemon = daemon
         self.dashboard = dashboard
         if os.geteuid() == 0 or not root.is_absolute() or '..' in root.parts:
             raise ValueError('use a non-root service account and an absolute private directory')
@@ -183,6 +211,9 @@ class Console(HTTPServer):
         self.authorization = ('Bearer ' + browser_code).encode('ascii')
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f'{LOOPBACK}:{self.server_port}'
+
+    def query(self, command, *, deadline=None):
+        return service(self.socket_path, self.owner_key, command, deadline=deadline, daemon=self.daemon)
 
     def server_close(self):
         if self.mux:
@@ -315,12 +346,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise Unavailable()
 
                 def query(command, deadline):
-                    return service(self.server.socket_path, self.server.owner_key, command, deadline=deadline)
+                    return self.server.query(command, deadline=deadline)
 
                 value = self.server.mux.request(*watch.groups(), query, timeline)
             elif review:
                 run, decision, target, output = review.groups()
-                rows = service(self.server.socket_path, self.server.owner_key, f'{decision} {run} {target} {output}')
+                rows = self.server.query(f'{decision} {run} {target} {output}')
                 if decision == 'reject':
                     if rows != [f'review {run} rejected']:
                         raise Unavailable()
@@ -333,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
                              'head': workspaces[0]['head']}
             else:
                 run = route[1]
-                rows = service(self.server.socket_path, self.server.owner_key, f'cancel {run}')
+                rows = self.server.query(f'cancel {run}')
                 states = 'stopping|completed|failed|cancelled|timed_out|denied'
                 result = re.fullmatch(rf'status {run} ({states})', rows[0]) if len(rows) == 1 else None
                 if not result:
@@ -379,15 +410,15 @@ class Handler(BaseHTTPRequestHandler):
                 wid, after = page[1], int(page[2])
                 if after > MAX_SEQ:
                     raise Denied(400, 'invalid_request')
-                rows = service(self.server.socket_path, self.server.owner_key, f'events {wid} {after}')
+                rows = self.server.query(f'events {wid} {after}')
                 value = timeline(rows, wid, after)
             elif preview:
                 run = preview[1]
-                rows = service(self.server.socket_path, self.server.owner_key, f'preview {run}')
+                rows = self.server.query(f'preview {run}')
                 value = run_preview(rows, run)
                 usage_receipt.attach(self.server.receipts, self.server.socket_path.parent, rows, value)
             else:
-                value = inventory(service(self.server.socket_path, self.server.owner_key, 'list'))
+                value = inventory(self.server.query('list'))
         except Denied as error:
             self.json_reply(error.status, {'error': error.code})
         except (OSError, UnicodeError, Unavailable):
@@ -399,13 +430,23 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('private_dir', type=Path)
+    # Only a source checkout needs an external Cargo installation. Packages
+    # always use the sibling bin/raosd, never an environment or PATH lookup.
+    parser.set_defaults(daemon=None)
+    if (Path(__file__).resolve().parents[1] / 'Cargo.toml').is_file():
+        parser.add_argument('--daemon', type=Path, required=True,
+                            help='absolute path to the trusted running raosd executable')
     parser.add_argument('--receipts', type=Path, help='private external usage or version verifier directory')
     parser.add_argument('--mux', type=Path, help='absolute path to the optional raos-mux companion')
     args = parser.parse_args()
+    if args.daemon is not None and not (args.daemon.is_absolute() and args.daemon.is_file()
+                                        and os.access(args.daemon, os.X_OK)):
+        parser.error('--daemon must name an absolute executable file')
     key = sys.stdin.buffer.read(66)
     code = secrets.token_hex(32)
     try:
-        with Console(args.private_dir, key, code, receipts=args.receipts, mux=args.mux) as console:
+        with Console(args.private_dir, key, code, receipts=args.receipts, mux=args.mux,
+                     daemon=args.daemon) as console:
             with open('/dev/tty', 'w', encoding='ascii') as tty:
                 tty.write(f'Open http://{console.host}/\nBrowser code: {code}\n')
             console.serve_forever()
